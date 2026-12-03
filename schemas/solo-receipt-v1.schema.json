@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/yevhenx33/vliw-benchmark/blob/main/schemas/solo-receipt-v1.schema.json",
+  "title": "Solo VLIW attempt receipt v1",
+  "description": "Shape validation only; the protocol defines additional evidence and cross-field checks.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "protocol", "identity", "inputs", "model", "execution", "grading", "accounting", "verdict", "evidence"],
+  "properties": {
+    "schema_version": {"const": "1.0.0"},
+    "protocol": {"const": "solo-vliw/1.0.0"},
+    "identity": {"type": "object", "additionalProperties": false,
+      "required": ["campaign_id", "cell_id", "attempt_id", "revision", "supersedes_sha256", "replacement_of"],
+      "properties": {"campaign_id": {"$ref": "#/$defs/id"}, "cell_id": {"$ref": "#/$defs/id"}, "attempt_id": {"$ref": "#/$defs/id"}, "revision": {"type": "integer", "minimum": 1}, "supersedes_sha256": {"$ref": "#/$defs/optional_hash"}, "replacement_of": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]}}},
+    "inputs": {"type": "object", "additionalProperties": false,
+      "required": ["plan_sha256", "challenge_id", "challenge_version", "challenge_sha256", "judge_version", "judge_sha256", "prompt_sha256", "environment_sha256", "tool_policy_sha256"],
+      "properties": {"plan_sha256": {"$ref": "#/$defs/hash"}, "challenge_id": {"$ref": "#/$defs/id"}, "challenge_version": {"$ref": "#/$defs/id"}, "challenge_sha256": {"$ref": "#/$defs/hash"}, "judge_version": {"$ref": "#/$defs/id"}, "judge_sha256": {"$ref": "#/$defs/hash"}, "prompt_sha256": {"$ref": "#/$defs/hash"}, "environment_sha256": {"$ref": "#/$defs/optional_hash"}, "tool_policy_sha256": {"$ref": "#/$defs/hash"}}},
+    "model": {"type": "object", "additionalProperties": false,
+      "required": ["requested", "provider", "served_model", "served_revision", "service_tier", "precision", "native_effort", "adapter", "adapter_sha256", "harness_sha256", "effective_context_sha256"],
+      "properties": {"requested": {"$ref": "#/$defs/id"}, "provider": {"$ref": "#/$defs/optional_id"}, "served_model": {"$ref": "#/$defs/optional_id"}, "served_revision": {"$ref": "#/$defs/optional_id"}, "service_tier": {"$ref": "#/$defs/optional_id"}, "precision": {"$ref": "#/$defs/optional_id"}, "native_effort": {"$ref": "#/$defs/id"}, "adapter": {"$ref": "#/$defs/id"}, "adapter_sha256": {"$ref": "#/$defs/hash"}, "harness_sha256": {"$ref": "#/$defs/hash"}, "effective_context_sha256": {"$ref": "#/$defs/optional_hash"}}},
+    "execution": {"type": "object", "additionalProperties": false,
+      "required": ["state", "started_at", "cutoff_at", "budget_seconds", "elapsed_ms", "cutoff_overshoot_ms", "selected_source_sha256", "checkpoint_at", "root_sessions", "delegations"],
+      "properties": {"state": {"enum": ["completed", "deadline", "cancelled", "capacity", "infrastructure_error", "unavailable", "unfinished"]}, "started_at": {"$ref": "#/$defs/optional_time"}, "cutoff_at": {"$ref": "#/$defs/optional_time"}, "budget_seconds": {"type": "integer", "minimum": 1}, "elapsed_ms": {"$ref": "#/$defs/optional_nonnegative"}, "cutoff_overshoot_ms": {"$ref": "#/$defs/optional_nonnegative"}, "selected_source_sha256": {"$ref": "#/$defs/optional_hash"}, "checkpoint_at": {"$ref": "#/$defs/optional_time"}, "root_sessions": {"$ref": "#/$defs/optional_nonnegative"}, "delegations": {"$ref": "#/$defs/optional_nonnegative"}}},
+    "grading": {"type": "object", "additionalProperties": false,
+      "required": ["status", "program_sha256", "cases_passed", "cases_total", "worst_cycles", "score_evidence_sha256"],
+      "properties": {"status": {"enum": ["verified", "incorrect", "unavailable"]}, "program_sha256": {"$ref": "#/$defs/optional_hash"}, "cases_passed": {"$ref": "#/$defs/optional_nonnegative"}, "cases_total": {"$ref": "#/$defs/optional_nonnegative"}, "worst_cycles": {"$ref": "#/$defs/optional_nonnegative"}, "score_evidence_sha256": {"$ref": "#/$defs/optional_hash"}}},
+    "accounting": {"type": "object", "additionalProperties": false,
+      "required": ["status", "lower_usd", "upper_usd", "rate_snapshot_sha256", "usage_evidence_sha256", "billed_usd"],
+      "properties": {"status": {"enum": ["exact_equivalent", "bounded_equivalent", "unknown"]}, "lower_usd": {"$ref": "#/$defs/optional_decimal"}, "upper_usd": {"$ref": "#/$defs/optional_decimal"}, "rate_snapshot_sha256": {"$ref": "#/$defs/optional_hash"}, "usage_evidence_sha256": {"$ref": "#/$defs/optional_hash"}, "billed_usd": {"$ref": "#/$defs/optional_decimal"}}},
+    "verdict": {"type": "object", "additionalProperties": false,
+      "required": ["protocol_status", "comparison_status", "reasons"],
+      "properties": {"protocol_status": {"enum": ["verified", "failed", "unverified"]}, "comparison_status": {"enum": ["controlled_eligible", "system_eligible", "descriptive_only", "ineligible"]}, "reasons": {"type": "array", "items": {"$ref": "#/$defs/id"}, "uniqueItems": true}}},
+    "evidence": {"type": "array", "minItems": 1, "items": {"type": "object", "additionalProperties": false, "required": ["kind", "sha256", "locator", "access"], "properties": {"kind": {"$ref": "#/$defs/id"}, "sha256": {"$ref": "#/$defs/hash"}, "locator": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]}, "access": {"enum": ["public", "restricted", "unavailable"]}}}}
+  },
+  "allOf": [
+    {"if": {"properties": {"accounting": {"properties": {"status": {"const": "exact_equivalent"}}}}}, "then": {"properties": {"accounting": {"properties": {"lower_usd": {"type": "string"}, "upper_usd": {"type": "string"}, "rate_snapshot_sha256": {"$ref": "#/$defs/hash"}, "usage_evidence_sha256": {"$ref": "#/$defs/hash"}}}}}},
+    {"if": {"properties": {"accounting": {"properties": {"status": {"const": "bounded_equivalent"}}}}}, "then": {"properties": {"accounting": {"properties": {"lower_usd": {"type": "string"}, "rate_snapshot_sha256": {"$ref": "#/$defs/hash"}, "usage_evidence_sha256": {"$ref": "#/$defs/hash"}}}}}},
+    {"if": {"properties": {"accounting": {"properties": {"status": {"const": "unknown"}}}}}, "then": {"properties": {"accounting": {"properties": {"lower_usd": {"type": "null"}, "upper_usd": {"type": "null"}}}}}},
+    {"if": {"properties": {"grading": {"properties": {"status": {"const": "verified"}}}}}, "then": {"properties": {"execution": {"properties": {"selected_source_sha256": {"$ref": "#/$defs/hash"}}}, "grading": {"properties": {"program_sha256": {"$ref": "#/$defs/hash"}, "cases_passed": {"type": "integer", "minimum": 1}, "cases_total": {"type": "integer", "minimum": 1}, "worst_cycles": {"type": "integer", "minimum": 1}, "score_evidence_sha256": {"$ref": "#/$defs/hash"}}}}}}
+  ],
+  "$defs": {
+    "id": {"type": "string", "minLength": 1, "maxLength": 512},
+    "optional_id": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "optional_hash": {"anyOf": [{"$ref": "#/$defs/hash"}, {"type": "null"}]},
+    "optional_time": {"anyOf": [{"type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"}, {"type": "null"}]},
+    "optional_nonnegative": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+    "optional_decimal": {"anyOf": [{"type": "string", "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$"}, {"type": "null"}]}
+  }
+}
