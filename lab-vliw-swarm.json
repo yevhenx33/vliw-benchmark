@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "seconds": 5400,
+  "repeats": 3,
+  "parallelism": 3,
+  "api_funded": true,
+  "vliw_swarm": true,
+  "seed": 20261016,
+  "tiers": [
+    "light"
+  ],
+  "presets": {
+    "vliw-swarm": [
+      0
+    ]
+  },
+  "models": [
+    {
+      "id": "gpt-6.2-sol",
+      "adapter": "codex_exec",
+      "program": "/home/ubuntu/Benchmark/campaigns/.vliw-swarm-runtime/native-0.169.1/vendor/x86_64-unknown-linux-musl/bin/codex",
+      "tiers": {
+        "light": "low"
+      },
+      "max_workers": 0,
+      "expected_version": "codex-cli 0.169.1",
+      "pricing": {
+        "label": "2026-11-18 API Standard short-context rates; excludes billing adjustments",
+        "input_per_million": 2,
+        "cached_per_million": 0.1,
+        "output_per_million": 10
+      }
+    }
+  ]
+}

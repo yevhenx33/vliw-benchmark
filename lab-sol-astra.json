@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "seconds": 600,
+  "repeats": 3,
+  "parallelism": 2,
+  "api_funded": true,
+  "seed": 20261016,
+  "tiers": [
+    "light",
+    "medium",
+    "high",
+    "extra-high"
+  ],
+  "presets": {
+    "solo": [
+      0
+    ]
+  },
+  "models": [
+    {
+      "id": "gpt-6.2-sol",
+      "adapter": "codex_exec",
+      "program": "/home/ubuntu/.nvm/versions/node/v24.16.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+      "tiers": {
+        "light": "low",
+        "medium": "medium",
+        "high": "high",
+        "extra-high": "xhigh"
+      },
+      "max_workers": 0,
+      "expected_version": "codex-cli 0.169.1",
+      "pricing": {
+        "label": "2026-11-18 API Standard short-context rates; excludes billing adjustments",
+        "input_per_million": 2,
+        "cached_per_million": 0.1,
+        "output_per_million": 10
+      }
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "adapter": "codex_exec",
+      "program": "/home/ubuntu/.nvm/versions/node/v24.16.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+      "tiers": {
+        "light": "low",
+        "medium": "medium",
+        "high": "high",
+        "extra-high": "xhigh"
+      },
+      "max_workers": 0,
+      "expected_version": "codex-cli 0.169.1",
+      "pricing": {
+        "label": "2026-11-18 API Standard short-context rates; excludes billing adjustments",
+        "input_per_million": 8,
+        "cached_per_million": 0.4,
+        "output_per_million": 40
+      }
+    }
+  ]
+}

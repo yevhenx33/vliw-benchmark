@@ -38,7 +38,7 @@ fn fixture() -> (Config, Challenge) {
         submission: "selected.txt".into(),
         receipt: "selected.json".into(),
         submission_target: "candidate.txt".into(),
-        added_lines_per_candidate: 5,
+        added_lines_per_candidate: Some(5),
         judge_commands: vec![vec!["/bin/sh".into(), "{judge}/judge.sh".into()]],
         judge_seconds: 1,
         score_file: "score.json".into(),
@@ -64,6 +64,165 @@ fn matrices_repeats_and_unsupported_are_explicit() {
     assert_eq!(cells(&c, "solo").len(), 4);
     c.models[0].max_workers = 0;
     assert!(cells(&c, "teams").iter().filter(|x| x.workers > 0).all(|x| x.unavailable.is_some()));
+}
+
+#[test]
+fn sol_astra_lab_plan_contains_24_api_funded_solo_attempts() {
+    let c: Config = serde_json::from_str(include_str!("../lab-sol-astra.json")).unwrap();
+    let ch: Challenge = serde_json::from_str(include_str!("../challenges/vliw.json")).unwrap();
+    validate(&c, &ch, "solo").unwrap();
+    let grid = cells(&c, "solo");
+    assert_eq!(c.parallelism, 2);
+    assert!(c.api_funded);
+    assert_eq!(c.seconds, 600);
+    assert_eq!(grid.len(), 24);
+    assert_eq!(grid.iter().map(|x| &x.id).collect::<BTreeSet<_>>().len(), 24);
+    for model in [&c.models[0], &c.models[1]] {
+        assert_eq!(model.tiers.values().map(String::as_str).collect::<BTreeSet<_>>(), BTreeSet::from(["low", "medium", "high", "xhigh"]));
+    }
+    assert_eq!(c.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["gpt-6.2-sol", "gpt-6.2-astra"]);
+    assert!(grid.iter().all(|x| x.workers == 0 && x.unavailable.is_none()));
+}
+
+#[test]
+fn api_fast_mode_is_an_explicit_codex_override() {
+    let mut config: Config = serde_json::from_str(include_str!("../lab-sol-astra.json")).unwrap();
+    let challenge: Challenge = serde_json::from_str(include_str!("../challenges/vliw.json")).unwrap();
+    config.models[0].service_tier = Some("fast".into());
+    config.models[0].program = "/bin/sh".into();
+    validate(&config, &challenge, "solo").unwrap();
+    let cell = cells(&config, "solo").into_iter().find(|cell| cell.model_index == 0).unwrap();
+    let scratch = Temp::new();
+    let command = adapters::command(&config.models[0], &cell, &scratch.0, &scratch.0, Some(("dummy", &scratch.0, 1)), None).unwrap();
+    let args = command.get_args().collect::<Vec<_>>();
+    assert!(args.windows(2).any(|pair| pair == ["-c", "service_tier=\"fast\""]));
+    config.models[0].service_tier = Some("ultrafast".into());
+    assert!(validate(&config, &challenge, "solo").is_err());
+}
+
+#[test]
+fn solver_memory_override_leaves_the_judge_at_default() {
+    let mut config: Config = serde_json::from_str(include_str!("../lab-sol-astra.json")).unwrap();
+    let challenge: Challenge = serde_json::from_str(include_str!("../challenges/vliw.json")).unwrap();
+    let scratch = Temp::new();
+    let model = &config.models[0];
+    let solver = lab::codex_command(Path::new(&model.program), &scratch.0, "dummy", 4);
+    assert!(solver.get_args().any(|arg| arg == "--property=MemoryMax=4G"));
+    let judge = lab::judge_command(&scratch.0, &scratch.0, &["python3".into(), "script.py".into()], 2).unwrap();
+    assert!(judge.get_args().any(|arg| arg == "--property=MemoryMax=1G"));
+    config.solver_memory_gib = Some(4);
+    validate(&config, &challenge, "solo").unwrap();
+    config.solver_memory_gib = Some(5);
+    assert!(validate(&config, &challenge, "solo").is_err());
+}
+
+fn parallel_fixture(fail_first: bool) {
+    let t = Temp::new();
+    let gates = t.0.join("gates");
+    fs::create_dir(&gates).unwrap();
+    let (mut c, mut ch) = fixture();
+    let lab: Config = serde_json::from_str(include_str!("../lab-sol-astra.json")).unwrap();
+    c.parallelism = lab.parallelism;
+    c.repeats = lab.repeats;
+    c.tiers = lab.tiers;
+    c.seconds = 4;
+    let mut fixture_model = c.models.remove(0);
+    for m in lab.models {
+        fixture_model.id = m.id;
+        fixture_model.tiers = m.tiers;
+        fixture_model.args = vec!["-c".into(), r#"
+            set -eu
+            root=$1
+            id=$(basename "$(dirname "$2")")
+            peer=$(cat "$root/$id.peer")
+            while IFS= read -r prior; do
+                test -e "$root/$prior.graded"
+            done < "$root/$id.prior"
+            test ! -e "$root/$id.started"
+            touch "$root/$id.started"
+            while [ ! -e "$root/$peer.started" ]; do sleep 0.01; done
+            printf '{"type":"benchmark.context","id":"%s","parent":null,"model":"%s","effort":"%s","complete":true,"usage":{"input_tokens":100,"cached_input_tokens":50,"output_tokens":10}}\n' "$id" "$3" "$4"
+            touch "$root/$id.done"
+            test ! -e "$root/$id.fail"
+        "#.into(), "fixture".into(), gates.to_string_lossy().into_owned(), "{workspace}".into(), "{model}".into(), "{effort}".into()];
+        c.models.push(fixture_model.clone());
+    }
+    ch.judge_files[0] = file("judge.sh", r#"
+        set -eu
+        id=$(basename "$(dirname "$PWD")")
+        peer=$(cat "$1/$id.peer")
+        test -e "$1/$id.done"
+        test -e "$1/$peer.done"
+        test "$(cat candidate.txt)" = 7
+        printf '%s' '{"correct":true,"value":7}' > score.json
+        touch "$1/$id.graded"
+    "#);
+    ch.judge_commands[0].push(gates.to_string_lossy().into_owned());
+    let grid = cells(&c, "solo");
+    let mut prior = String::new();
+    for pair in grid.chunks_exact(2) {
+        fs::write(gates.join(format!("{}.peer", pair[0].id)), &pair[1].id).unwrap();
+        fs::write(gates.join(format!("{}.peer", pair[1].id)), &pair[0].id).unwrap();
+        for cell in pair {
+            fs::write(gates.join(format!("{}.prior", cell.id)), &prior).unwrap();
+        }
+        prior = format!("{}\n{}\n", pair[0].id, pair[1].id);
+    }
+    if fail_first {
+        fs::write(gates.join(format!("{}.fail", grid[0].id)), b"").unwrap();
+    }
+    let root = t.0.join("campaign");
+    prepare(c, ch, "solo", &root).unwrap();
+    assert!(run_campaign(&root, Some(Path::new("/not-a-key"))).is_err());
+    assert!(!root.join("started").exists());
+    run(&root).unwrap();
+    assert!(run(&root).is_err());
+
+    let completed = if fail_first { 2 } else { 24 };
+    for (i, cell) in grid.iter().enumerate() {
+        let result_path = root.join(format!("{}.json", cell.id));
+        assert_eq!(gates.join(format!("{}.started", cell.id)).exists(), i < completed);
+        if i >= completed {
+            assert!(!result_path.exists());
+            continue;
+        }
+        let r: Value = load(&result_path).unwrap();
+        assert_eq!(r["cell"]["id"], cell.id);
+        assert_eq!(r["valid"], !(fail_first && i == 0), "{r}");
+        assert_eq!(r["grading"]["score"], 7.0);
+        assert_eq!(r["accounting"]["recorded_input"], 100);
+    }
+    let report = report_value(&root).unwrap();
+    assert_eq!(report["planned_cells"], 24);
+    assert_eq!(report["cells_with_cost"], completed);
+    let unfinished: u64 = report["groups"].as_array().unwrap().iter().map(|g| g["unfinished"].as_u64().unwrap()).sum();
+    assert_eq!(unfinished, 24 - completed as u64);
+}
+
+#[test]
+fn offline_parallel_matrix_overlaps_solvers_and_drains_before_judging() {
+    parallel_fixture(false);
+}
+
+#[test]
+fn offline_parallel_infrastructure_failure_drains_peer_then_stops_admission() {
+    parallel_fixture(true);
+}
+
+#[test]
+fn api_key_input_requires_an_owner_only_regular_file() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let t = Temp::new();
+    let key = t.0.join("key");
+    fs::write(&key, "sk-offline-canary\n").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(lab::read_key(&key).unwrap_err().to_string().contains("private regular file"));
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(lab::read_key(&key).unwrap(), "sk-offline-canary");
+    let link = t.0.join("key-link");
+    symlink(&key, &link).unwrap();
+    assert!(lab::read_key(&link).is_err());
 }
 #[test]
 fn plan_does_not_execute_adapter() {
@@ -203,6 +362,26 @@ fn frozen_vliw_manifest_and_judge_preserve_legacy_rules() {
     assert_eq!(hash(old.as_bytes()), ch.provenance["original_judge_sha256"]);
 }
 #[test]
+fn uncapped_vliw_preserves_the_judge_and_accepts_large_source() {
+    let mut ch: Challenge = serde_json::from_str(include_str!("../challenges/vliw.json")).unwrap();
+    let t = Temp::new();
+    materialize(&t.0, &ch.public_files).unwrap();
+    let starter = fs::read_to_string(t.0.join(&ch.candidate)).unwrap();
+    let expanded = format!("{starter}\n{}", "# extra line\n".repeat(501));
+    fs::write(t.0.join(&ch.candidate), &expanded).unwrap();
+    assert!(source_limits(&t.0, &ch, 0).is_err());
+    ch.added_lines_per_candidate = None;
+    assert!(lab::supports(&ch));
+    source_limits(&t.0, &ch, 0).unwrap();
+    let judge = t.0.join("judge");
+    materialize(&judge, &ch.judge_files).unwrap();
+    let result = grade(&ch, &judge, &t.0.join("stage"), expanded.as_bytes()).unwrap();
+    assert_eq!(result["correct"], true);
+    assert_eq!(result["score"], 147_734.0);
+    ch.judge_seconds -= 1;
+    assert!(!lab::supports(&ch));
+}
+#[test]
 fn repeated_lines_count_as_additions_and_reports_preserve_failures() {
     assert!(!within_allowance("a\nb\n", "a\na\na\nb\n", 1));
     let t = Temp::new();
@@ -290,4 +469,101 @@ fn team_agent_names_match_count_and_tool_grammar() {
             assert!(name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
         }
     }
+}
+
+#[test]
+fn swarm_runs_through_both_milestones_and_keeps_the_best_verified_archive() {
+    let tmp = Temp::new();
+    let (mut config, mut challenge) = fixture();
+    config.seconds = 6;
+    config.parallelism = 3;
+    config.vliw_swarm = true;
+    config.tiers = vec!["light".into()];
+    challenge.added_lines_per_candidate = None;
+    challenge.public_files[0] = file("candidate.txt", "100\n");
+    challenge.judge_files = vec![file(
+        "judge.sh",
+        "n=$(cat candidate.txt); case \"$n\" in 7|8) printf '{\"correct\":true,\"value\":%s}' \"$n\" > score.json;; *) exit 1;; esac\n",
+    )];
+    config.models[0].args = vec!["-eu".into(), "-c".into(), r#"
+        sleep 0.2
+        id=$(basename "$(dirname "$PWD")")
+        board=$(realpath ../../board)
+        publish() {
+            printf '%s\n' "$1" > .swarm/temp
+            digest=$(sha256sum .swarm/temp | cut -d ' ' -f1)
+            mv .swarm/temp ".swarm/candidate-$digest.py"
+        }
+        publish 8
+        if [ "${id##*-}" = r1 ]; then
+            publish 7
+            printf '{"parents":[],"used_peer_findings":[],"change":"kept original improvement"}' > ".swarm/lineage-$digest.json"
+        fi
+        printf '{"tried":"schedule","result":"locally valid","reproduce":"inspect source","candidate_sha256":"%s"}' "$digest" > .swarm/finding-1.json
+        while [ ! -f "$board/minute-1.json" ]; do sleep 0.05; done
+        if [ "${id##*-}" = r1 ]; then
+            publish 1
+        fi
+        if [ "${id##*-}" = r3 ]; then
+            while [ ! -f "$board/minute-2.json" ]; do sleep 0.05; done
+            sleep 0.1
+        fi
+        printf '{"tried":"combine","result":"compared","reproduce":"reuse schedule"}' > .swarm/finding-2.json
+        while [ ! -f "$board/minute-2.json" ]; do sleep 0.05; done
+        printf '%s\n' '{"type":"benchmark.context","id":"root","parent":null,"model":"fixture-model","effort":"low","complete":false,"usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":10}}'
+        sleep 60
+    "#.into()];
+    let plan = Plan {
+        schema_version: 1, preset: "solo".into(), cells: cells(&config, "solo"),
+        config, challenge, runner_sha256: String::new(), programs: BTreeMap::new(),
+    };
+    let spend_stop = std::env::var_os("VLIW_SWARM_SPEND_STOP_FIXTURE").is_some();
+    let stopper = spend_stop.then(|| {
+        adapters::install_signals();
+        let snapshot = tmp.0.join("board/minute-2.json");
+        thread::spawn(move || {
+            let limit = Instant::now() + Duration::from_secs(5);
+            while !snapshot.is_file() && Instant::now() < limit {
+                thread::sleep(Duration::from_millis(20));
+            }
+            thread::sleep(Duration::from_millis(450));
+            unsafe { libc::kill(libc::getpid(), libc::SIGUSR1) };
+        })
+    });
+    swarm::run(&tmp.0, &plan, None).unwrap();
+    if let Some(stopper) = stopper {
+        stopper.join().unwrap();
+    }
+    let report = swarm::report(&tmp.0, &plan).unwrap();
+    assert_eq!(report["all_solvers_reached_cutoff"], !spend_stop);
+    assert_eq!(report["stopped_for_spend"], spend_stop);
+    assert_eq!(report["all_solvers_valid"], true);
+    assert_eq!(report["board"]["on_time"], 5, "{report}");
+    assert_eq!(report["board"]["snapshots"][0]["posts"].as_array().unwrap().len(), 3);
+    let deadline_1: Value = load(&tmp.0.join("board/minute-1.json")).unwrap();
+    assert_eq!(deadline_1["posts"], report["board"]["snapshots"][0]["posts"]);
+    assert_eq!(report["best_verified"]["score"].as_f64(), Some(7.0));
+    assert_eq!(report["best_verified"]["lineage"]["change"], "kept original improvement");
+    assert_eq!(fs::read(tmp.0.join("board").join(format!("candidate-{}.py", hash(b"7\n")))).unwrap(), b"7\n");
+    let lanes = report["solvers"].as_array().unwrap();
+    let early = lanes.iter().find(|r| r["cell"]["repeat"] == 1).unwrap();
+    assert!(early["submissions"].as_array().unwrap().iter().any(|c| c["sha256"] == hash(b"1\n") && c["grading"]["correct"] == false));
+    let late = lanes.iter().find(|r| r["cell"]["repeat"] == 3).unwrap();
+    assert_eq!(late["late_findings"][0]["minute"], 2);
+    let known_windows: BTreeSet<_> = plan.cells.iter().map(|cell| fs::read(tmp.0.join(&cell.id).join("work/window.json")).unwrap()).collect();
+    assert_eq!(known_windows.len(), 1);
+    assert_eq!(report["usage"]["recorded"]["input_tokens"], 300);
+    assert_eq!(report["usage"]["usage_complete"], false);
+}
+
+#[test]
+fn swarm_spend_stop_still_grades_archived_candidates() {
+    // Keep the runner-wide signal flag within a dedicated test process.
+    let status = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("tests::swarm_runs_through_both_milestones_and_keeps_the_best_verified_archive")
+        .env("VLIW_SWARM_SPEND_STOP_FIXTURE", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
 }

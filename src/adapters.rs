@@ -6,17 +6,25 @@ use std::{
     thread,
 };
 static CANCEL: AtomicBool = AtomicBool::new(false);
+static SPEND_STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn interrupt(_: i32) {
     CANCEL.store(true, Ordering::SeqCst);
+}
+extern "C" fn stop_spending(_: i32) {
+    SPEND_STOP.store(true, Ordering::SeqCst);
 }
 pub fn install_signals() {
     unsafe {
         libc::signal(libc::SIGINT, interrupt as usize);
         libc::signal(libc::SIGTERM, interrupt as usize);
+        libc::signal(libc::SIGUSR1, stop_spending as usize);
     }
 }
 pub fn cancelled() -> bool {
     CANCEL.load(Ordering::SeqCst)
+}
+pub fn spend_stopped() -> bool {
+    SPEND_STOP.load(Ordering::SeqCst)
 }
 fn signal(pid: i32, sig: i32) {
     unsafe {
@@ -63,17 +71,44 @@ impl Drop for Process {
         let _ = self.child.wait();
     }
 }
-pub fn bounded(mut command: Command, limit: Duration, dir: &Path, name: &str, snapshot: Option<(&Path, &Path, &Path)>) -> Result<Value> {
+pub fn bounded(command: Command, limit: Duration, dir: &Path, name: &str, snapshot: Option<(&Path, &Path, &Path)>) -> Result<Value> {
+    bounded_inner(command, limit, None, dir, name, snapshot)
+}
+pub fn bounded_until(command: Command, deadline: Instant, dir: &Path, name: &str, snapshot: Option<(&Path, &Path, &Path)>) -> Result<Value> {
+    bounded_inner(command, Duration::ZERO, Some(deadline), dir, name, snapshot)
+}
+fn bounded_inner(mut command: Command, limit: Duration, deadline: Option<Instant>, dir: &Path, name: &str, snapshot: Option<(&Path, &Path, &Path)>) -> Result<Value> {
     let out = dir.join(format!("{name}.jsonl"));
     let err = dir.join(format!("{name}.stderr"));
     command.stdout(fs::File::create(&out)?).stderr(fs::File::create(&err)?).process_group(0);
     let start = Instant::now();
+    let swarm_window = deadline.is_some();
+    let deadline = deadline.unwrap_or(start + limit);
+    require(!cancelled(), "cancelled before process launch")?;
+    require(!swarm_window || !spend_stopped(), "spend stop before solver launch")?;
+    require(start < deadline, "solver deadline passed before launch")?;
+    let launched_ns = epoch_ns();
     let mut process = Process { child: command.spawn()?, seen: BTreeSet::new() };
     let stop;
     let exit_code;
     let mut checkpoints = vec![];
     let mut last_receipt = Value::Null;
     loop {
+        if cancelled() {
+            stop = "cancelled";
+            exit_code = None;
+            break;
+        }
+        if swarm_window && spend_stopped() {
+            stop = "spend_limit";
+            exit_code = None;
+            break;
+        }
+        if Instant::now() >= deadline {
+            stop = "deadline";
+            exit_code = None;
+            break;
+        }
         process.seen.extend(descendants(process.child.id()));
         if let Some((_, _, receipt)) = snapshot {
             if let Ok(value) = load::<Value>(receipt) {
@@ -82,16 +117,6 @@ pub fn bounded(mut command: Command, limit: Duration, dir: &Path, name: &str, sn
                     last_receipt = value;
                 }
             }
-        }
-        if cancelled() {
-            stop = "cancelled";
-            exit_code = None;
-            break;
-        }
-        if start.elapsed() >= limit {
-            stop = "deadline";
-            exit_code = None;
-            break;
         }
         if fs::metadata(&out)?.len() + fs::metadata(&err)?.len() > 67_108_864 {
             stop = "log_limit";
@@ -103,25 +128,32 @@ pub fn bounded(mut command: Command, limit: Duration, dir: &Path, name: &str, sn
             exit_code = status.code();
             break;
         }
-        thread::sleep(Duration::from_millis(20).min(limit.saturating_sub(start.elapsed())));
+        thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())));
     }
     signal(-(process.child.id() as i32), libc::SIGSTOP);
+    for pid in &process.seen {
+        signal(*pid as i32, libc::SIGSTOP);
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    let cutoff_epoch_ns = epoch_ns().to_string();
     process.seen.extend(descendants(process.child.id()));
     for pid in &process.seen {
         signal(*pid as i32, libc::SIGSTOP);
     }
     let snapshot_error =
         snapshot.and_then(|(from, to, _)| plain_bytes(from).and_then(|bytes| Ok(fs::write(to, bytes)?)).err().map(|e| e.to_string()));
-    let elapsed = start.elapsed().as_secs_f64();
-    let cutoff_epoch_ns = epoch_ns().to_string();
     drop(process);
     Ok(
-        json!({"stop":stop,"exit_code":exit_code,"elapsed_seconds":elapsed,"cutoff_epoch_ns":cutoff_epoch_ns,"checkpoints":checkpoints,"snapshot_error":snapshot_error,"stdout_sha256":hash(&fs::read(out)?),"stderr_sha256":hash(&fs::read(err)?)}),
+        json!({"stop":stop,"exit_code":exit_code,"elapsed_seconds":elapsed,"launched_epoch_ns":launched_ns.to_string(),
+            "cutoff_epoch_ns":cutoff_epoch_ns,"checkpoints":checkpoints,"snapshot_error":snapshot_error,"stdout_sha256":hash(&fs::read(out)?),"stderr_sha256":hash(&fs::read(err)?)}),
     )
 }
-pub fn command(model: &Model, cell: &Cell, work: &Path, dir: &Path) -> Result<Command> {
+pub fn command(model: &Model, cell: &Cell, work: &Path, dir: &Path, api: Option<(&str, &Path, u8)>, board: Option<&Path>) -> Result<Command> {
     let program = resolve(&model.program)?;
-    let mut cmd = Command::new(program);
+    let mut cmd = match api {
+        Some((key, home, memory_gib)) => lab::codex_command(&program, home, key, memory_gib),
+        None => Command::new(&program),
+    };
     cmd.current_dir(work).env("PYTHONDONTWRITEBYTECODE", "1");
     if model.adapter == "command_v1" {
         let vars = BTreeMap::from([
@@ -133,30 +165,38 @@ pub fn command(model: &Model, cell: &Cell, work: &Path, dir: &Path) -> Result<Co
         ]);
         cmd.args(render(&model.args, &vars));
     } else {
-        let mut version_command = Command::new(resolve(&model.program)?);
-        version_command.arg("--version");
-        let actual = bounded(version_command, Duration::from_secs(10), dir, "version", None)?;
-        let version = fs::read_to_string(dir.join("version.jsonl"))?.trim().to_owned();
-        require(
-            actual["exit_code"] == 0 && model.expected_version.as_ref() == Some(&version),
-            "Codex version must match expected_version",
-        )?;
+        if api.is_none() {
+            let mut version_command = Command::new(&program);
+            version_command.arg("--version");
+            let actual = bounded(version_command, Duration::from_secs(10), dir, "version", None)?;
+            let version = fs::read_to_string(dir.join("version.jsonl"))?.trim().to_owned();
+            require(
+                actual["exit_code"] == 0 && model.expected_version.as_ref() == Some(&version),
+                "Codex version must match expected_version",
+            )?;
+        }
         cmd.args([
             "--no-daemon",
             "exec",
             "--ignore-user-config",
             "--ignore-rules",
             "--skip-git-repo-check",
-            "-s",
-            "workspace-write",
             "--json",
             "-m",
             &model.id,
         ]);
+        if api.is_some() {
+            cmd.args(["-c", lab::DEFAULT_PERMISSIONS]);
+            for setting in lab::codex_permissions(&program, board)? {
+                cmd.args(["-c", &setting]);
+            }
+            cmd.args(["-c", "forced_login_method=\"api\"", "-c", "web_search=\"disabled\""]);
+        } else {
+            cmd.args(["-s", "workspace-write", "-c", "sandbox_workspace_write.network_access=false"]);
+        }
         for value in [
             format!("model_reasoning_effort={:?}", cell.effort.as_ref().unwrap()),
             "approval_policy=\"never\"".into(),
-            "sandbox_workspace_write.network_access=false".into(),
             "features.apps=false".into(),
             "features.skip_host_skill_discovery=true".into(),
             format!("features.multi_agent={}", cell.workers > 0),
@@ -165,8 +205,11 @@ pub fn command(model: &Model, cell: &Cell, work: &Path, dir: &Path) -> Result<Co
         ] {
             cmd.args(["-c", &value]);
         }
+        if let Some(service_tier) = &model.service_tier {
+            cmd.args(["-c", &format!("service_tier={service_tier:?}")]);
+        }
         cmd.arg("-");
-        if let Some(home) = &model.codex_home {
+        if let Some(home) = model.codex_home.as_ref().filter(|_| api.is_none()) {
             cmd.env("CODEX_HOME", home);
         }
     }
@@ -175,16 +218,33 @@ pub fn command(model: &Model, cell: &Cell, work: &Path, dir: &Path) -> Result<Co
 fn jsonl(path: &Path) -> Vec<Value> {
     fs::read_to_string(path).unwrap_or_default().split('\n').filter_map(|s| serde_json::from_str(s).ok()).collect()
 }
-fn codex_contexts(model: &Model, dir: &Path) -> Result<Vec<Value>> {
+pub fn throttling(dir: &Path) -> Value {
+    fn rate_signal(message: &str) -> bool {
+        let message = message.to_ascii_lowercase();
+        ["rate limit", "rate_limit", "too many requests", "429 too many"]
+            .iter().any(|signal| message.contains(signal))
+    }
+    let events = fs::File::open(dir.join("adapter.jsonl")).ok().map(|file| {
+        std::io::BufReader::new(file).lines().map_while(std::result::Result::ok)
+            .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+            .filter(|event| matches!(event["type"].as_str(), Some("error" | "turn.failed")) && rate_signal(&event.to_string()))
+            .count()
+    });
+    let stderr_lines = fs::read_to_string(dir.join("adapter.stderr")).ok()
+        .map(|log| log.lines().filter(|line| rate_signal(line)).count());
+    json!({"matching_adapter_events":events,"matching_stderr_lines":stderr_lines})
+}
+fn codex_contexts(model: &Model, dir: &Path, private_home: Option<&Path>) -> Result<Vec<Value>> {
     let events = jsonl(&dir.join("adapter.jsonl"));
     let root = events.iter().find(|e| e["type"] == "thread.started").and_then(|e| e["thread_id"].as_str()).ok_or("no root thread")?;
-    let home = model
+    let home = private_home.map(Path::to_path_buf).or_else(|| model
         .codex_home
         .clone()
         .or_else(|| std::env::var("CODEX_HOME").ok())
-        .unwrap_or_else(|| format!("{}/.codex", std::env::var("HOME").unwrap_or_default()));
+        .map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".codex"));
     let mut logs = vec![];
-    let mut dirs = vec![PathBuf::from(home).join("sessions")];
+    let mut dirs = vec![home.join("sessions")];
     let mut visited = 0;
     while let Some(d) = dirs.pop() {
         for e in fs::read_dir(d)?.flatten() {
@@ -263,9 +323,13 @@ fn codex_contexts(model: &Model, dir: &Path) -> Result<Vec<Value>> {
     }
     Ok(out)
 }
+#[cfg(test)]
 pub fn account(model: &Model, cell: &Cell, dir: &Path) -> Value {
+    account_for_home(model, cell, dir, None)
+}
+pub fn account_for_home(model: &Model, cell: &Cell, dir: &Path, private_home: Option<&Path>) -> Value {
     let contexts = if model.adapter == "codex_exec" {
-        match codex_contexts(model, dir) {
+        match codex_contexts(model, dir, private_home) {
             Ok(c) => c,
             Err(e) => return json!({"settings_valid":false,"error":e.to_string()}),
         }

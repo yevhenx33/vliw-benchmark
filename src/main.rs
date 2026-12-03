@@ -4,11 +4,14 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     process::Command,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 mod adapters;
+mod lab;
+mod swarm;
 #[cfg(test)]
 mod tests;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -44,10 +47,24 @@ struct Config {
     schema_version: u32,
     seconds: u64,
     repeats: u32,
+    #[serde(default = "one_slot", skip_serializing_if = "is_serial")]
+    parallelism: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    api_funded: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    vliw_swarm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    solver_memory_gib: Option<u8>,
     seed: u64,
     tiers: Vec<String>,
     presets: BTreeMap<String, Vec<usize>>,
     models: Vec<Model>,
+}
+fn one_slot() -> usize {
+    1
+}
+fn is_serial(slots: &usize) -> bool {
+    *slots == one_slot()
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -63,6 +80,8 @@ struct Model {
     expected_version: Option<String>,
     #[serde(default)]
     codex_home: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    service_tier: Option<String>,
     #[serde(default)]
     pricing: Option<Pricing>,
 }
@@ -95,7 +114,8 @@ struct Challenge {
     submission: String,
     receipt: String,
     submission_target: String,
-    added_lines_per_candidate: usize,
+    #[serde(deserialize_with = "Option::deserialize")]
+    added_lines_per_candidate: Option<usize>,
     judge_commands: Vec<Vec<String>>,
     judge_seconds: u64,
     score_file: String,
@@ -106,7 +126,7 @@ struct Challenge {
     #[serde(default)]
     provenance: Value,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 struct Cell {
     id: String,
     model_index: usize,
@@ -128,19 +148,42 @@ struct Plan {
 }
 fn validate(config: &Config, challenge: &Challenge, preset: &str) -> Result<()> {
     require(config.schema_version == 1 && challenge.schema_version == 1, "unsupported schema version")?;
-    require((1..=3600).contains(&config.seconds) && (1..=100).contains(&config.repeats), "invalid time/repeats")?;
+    let max_seconds = if config.api_funded { 14_400 } else { 3_600 };
+    require((1..=max_seconds).contains(&config.seconds), &format!("solver window must be 1..{max_seconds} seconds"))?;
+    require((1..=100).contains(&config.repeats), "repeats must be 1..100")?;
     require(!config.models.is_empty() && !config.tiers.is_empty(), "empty models or tiers")?;
     let workers = config.presets.get(preset).ok_or("unknown preset")?;
+    require((1..=48).contains(&config.parallelism), "parallelism must be 1..48")?;
+    if let Some(memory) = config.solver_memory_gib {
+        require(config.api_funded && (1..=4).contains(&memory),
+            "solver_memory_gib must be 1..4 and requires an API-funded plan")?;
+    }
     require(!workers.is_empty() && workers.iter().all(|&w| w <= 5), "workers must be 0..5")?;
     require(workers.iter().collect::<BTreeSet<_>>().len() == workers.len(), "duplicate worker count")?;
     require(config.models.iter().map(|m| &m.id).collect::<BTreeSet<_>>().len() == config.models.len(), "duplicate model id")?;
     require(config.tiers.iter().collect::<BTreeSet<_>>().len() == config.tiers.len(), "duplicate tier")?;
     require(config.tiers.iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')), "invalid tier name")?;
     require(config.models.len() * config.tiers.len() * workers.len() * config.repeats as usize <= 10000, "plan exceeds 10000 cells")?;
+    if config.api_funded {
+        require(lab::supports(challenge), "API-funded judging requires the pinned VLIW challenge and judge contract")?;
+    }
+    if config.vliw_swarm {
+        swarm::validate(config, challenge, workers)?;
+    }
     for m in &config.models {
         require(!m.id.is_empty() && ["codex_exec", "command_v1"].contains(&m.adapter.as_str()), "unknown adapter or empty model")?;
         require(m.tiers.values().all(|s| !s.is_empty()), "empty native effort mapping")?;
         require(m.max_workers <= 5 && (m.adapter != "codex_exec" || m.args.is_empty()), "invalid adapter arguments")?;
+        if let Some(service_tier) = &m.service_tier {
+            require(config.api_funded && m.adapter == "codex_exec" && service_tier == "fast",
+                "explicit Fast mode requires an API-funded Codex campaign")?;
+        }
+        if config.api_funded {
+            require(workers == &[0] && m.adapter == "codex_exec" && m.codex_home.is_none() && m.expected_version.is_some(),
+                "API-funded campaigns require solo Codex models with a pinned version and private session state")?;
+        } else if config.parallelism > 1 {
+            require(m.adapter != "codex_exec", "parallel Codex runs require API-funded isolation")?;
+        }
         if let Some(p) = &m.pricing {
             require(
                 [p.input_per_million, p.cached_per_million, p.output_per_million].iter().all(|x| x.is_finite() && *x >= 0.0),
@@ -150,7 +193,9 @@ fn validate(config: &Config, challenge: &Challenge, preset: &str) -> Result<()> 
     }
     require(["min", "max"].contains(&challenge.direction.as_str()), "direction must be min/max")?;
     require((1..=600).contains(&challenge.judge_seconds) && !challenge.judge_commands.is_empty(), "invalid judge bounds")?;
-    require((1..=2000).contains(&challenge.added_lines_per_candidate), "source allowance must be 1..2000")?;
+    if let Some(cap) = challenge.added_lines_per_candidate {
+        require((1..=2000).contains(&cap), "source allowance must be 1..2000")?;
+    }
     for s in [&challenge.candidate, &challenge.submission, &challenge.receipt, &challenge.submission_target, &challenge.score_file] {
         require(safe(s), "unsafe challenge path")?;
     }
@@ -220,9 +265,10 @@ fn resolve(program: &str) -> Result<PathBuf> {
 fn prepare(config: Config, challenge: Challenge, preset: &str, output: &Path) -> Result<()> {
     validate(&config, &challenge, preset)?;
     let mut programs = BTreeMap::new();
-    for program in config.models.iter().map(|m| m.program.as_str()).chain(challenge.judge_commands.iter().map(|a| a[0].as_str())) {
-        let p = resolve(program)?;
-        programs.insert(p.to_string_lossy().into(), hash(&fs::read(&p)?));
+    for (_, p) in resolve_programs(&config, &challenge)? {
+        if let std::collections::btree_map::Entry::Vacant(entry) = programs.entry(p.display().to_string()) {
+            entry.insert(hash_file(&p)?);
+        }
     }
     let plan = Plan {
         schema_version: 1,
@@ -230,28 +276,101 @@ fn prepare(config: Config, challenge: Challenge, preset: &str, output: &Path) ->
         cells: cells(&config, preset),
         config,
         challenge,
-        runner_sha256: hash(&fs::read(std::env::current_exe()?)?),
+        runner_sha256: hash_file(&std::env::current_exe()?)?,
         programs,
     };
-    fs::create_dir(output)?;
+    if plan.config.api_funded {
+        lab::private_dir(output)?;
+    } else {
+        fs::create_dir(output)?;
+    }
     save(&output.join("plan.json"), &plan)?;
     fs::write(output.join("plan.sha256"), hash(&fs::read(output.join("plan.json"))?))?;
     Ok(())
 }
-fn frozen_plan(root: &Path) -> Result<Plan> {
-    require(fs::read_to_string(root.join("plan.sha256"))? == hash(&fs::read(root.join("plan.json"))?), "sealed plan changed")?;
-    let plan: Plan = load(&root.join("plan.json"))?;
+fn resolve_programs(config: &Config, challenge: &Challenge) -> Result<BTreeMap<String, PathBuf>> {
+    let mut programs = config.models.iter().map(|m| m.program.as_str())
+        .chain(challenge.judge_commands.iter().map(|a| a[0].as_str()))
+        .chain(config.api_funded.then_some(lab::PROGRAMS).into_iter().flatten())
+        .map(|name| Ok((name.to_owned(), resolve(name)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    if config.vliw_swarm {
+        let cli = &programs[&config.models[0].program];
+        let helper = lab::code_mode_host(cli)?;
+        let canonical = fs::canonicalize(&helper)?;
+        programs.insert(helper.display().to_string(), canonical);
+    }
+    Ok(programs)
+}
+fn hash_file(path: &Path) -> Result<String> {
+    let mut input = fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut input, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+#[derive(Eq, PartialEq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    changed_at: (i64, i64),
+    modified_at: (i64, i64),
+}
+fn file_identity(path: &Path) -> Result<FileIdentity> {
+    let meta = fs::metadata(path)?;
+    Ok(FileIdentity {
+        device: meta.dev(),
+        inode: meta.ino(),
+        bytes: meta.len(),
+        changed_at: (meta.ctime(), meta.ctime_nsec()),
+        modified_at: (meta.mtime(), meta.mtime_nsec()),
+    })
+}
+struct PlanInputs {
+    files: BTreeMap<PathBuf, FileIdentity>,
+    programs: BTreeMap<String, PathBuf>,
+}
+impl PlanInputs {
+    fn check(&self) -> Result<()> {
+        for (path, expected) in &self.files {
+            require(file_identity(path)? == *expected, &format!("frozen file changed: {}", path.display()))?;
+        }
+        for (program, expected) in &self.programs {
+            require(resolve(program)? == *expected, "executable resolution changed")?;
+        }
+        Ok(())
+    }
+}
+fn frozen_plan(root: &Path) -> Result<(Plan, PlanInputs)> {
+    let plan_path = root.join("plan.json");
+    let seal_path = root.join("plan.sha256");
+    let mut files = BTreeMap::from([
+        (plan_path.clone(), file_identity(&plan_path)?),
+        (seal_path.clone(), file_identity(&seal_path)?),
+    ]);
+    let plan_bytes = fs::read(plan_path)?;
+    require(fs::read_to_string(seal_path)? == hash(&plan_bytes), "sealed plan changed")?;
+    let plan: Plan = serde_json::from_slice(&plan_bytes)?;
     require(plan.schema_version == 1, "invalid plan version")?;
     validate(&plan.config, &plan.challenge, &plan.preset)?;
-    require(plan.runner_sha256 == hash(&fs::read(std::env::current_exe()?)?), "runner changed since prepare")?;
+    if plan.config.vliw_swarm {
+        require(plan.cells == cells(&plan.config, &plan.preset), "swarm cells do not match the sealed configuration")?;
+    }
+    let runner = std::env::current_exe()?;
+    files.insert(runner.clone(), file_identity(&runner)?);
+    require(plan.runner_sha256 == hash_file(&runner)?, "runner changed since prepare")?;
     for (p, h) in &plan.programs {
-        require(hash(&fs::read(p)?) == *h, "adapter executable changed")?;
+        let path = PathBuf::from(p);
+        files.insert(path.clone(), file_identity(&path)?);
+        require(hash_file(&path)? == *h, "adapter executable changed")?;
     }
-    for program in plan.config.models.iter().map(|m| m.program.as_str()).chain(plan.challenge.judge_commands.iter().map(|a| a[0].as_str()))
-    {
-        require(plan.programs.contains_key(&resolve(program)?.display().to_string()), "executable resolution changed")?;
+    let programs = resolve_programs(&plan.config, &plan.challenge)?;
+    for path in programs.values() {
+        require(plan.programs.contains_key(&path.display().to_string()), "executable resolution changed")?;
     }
-    Ok(plan)
+    let inputs = PlanInputs { files, programs };
+    inputs.check()?;
+    Ok((plan, inputs))
 }
 fn materialize(root: &Path, files: &[FrozenFile]) -> Result<()> {
     fs::create_dir_all(root)?;
@@ -292,7 +411,10 @@ fn prompt(ch: &Challenge, cell: &Cell, seconds: u64) -> String {
         let names = (1..=cell.workers).map(|n| format!("worker_{n}")).collect::<Vec<_>>().join(", ");
         format!("Spawn exactly {} workers, each with a fresh context, identical model/effort and a complete independent candidate in worker-1 through worker-{}. Agent task_name values: {}. Agent names use underscores; directory names use hyphens. No recursive/replacement agents. You coordinate, advise and select; do not implement another candidate. Copy a worker's candidate into {} and invoke the provided checker to select it. Never write the selected checkpoint or receipt yourself.", cell.workers, cell.workers, names, ch.candidate)
     };
-    format!("{}\n\n{roles}\n\nYou have {seconds} seconds from the epoch in window.json, including reading, tools and coordination. There is no token ceiling. Finish before the deadline. Only change {} and the corresponding worker candidates. Each candidate may add at most {} lines over the pristine source; no auxiliary solution files or dependencies. The host grades only {} selected before the deadline. Use the supplied checker; do not write the checkpoint/receipt directly. Do not edit fixtures, simulator, checker or window.json. No network, commits, services, prior solutions, cross-attempt reads, judge access or new sessions. Worker directories already contain identical starting files.\n", ch.prompt, ch.candidate, ch.added_lines_per_candidate, ch.submission)
+    let allowance = ch.added_lines_per_candidate
+        .map(|cap| format!("Each candidate may add at most {cap} lines over the pristine source; no auxiliary solution files or dependencies."))
+        .unwrap_or_else(|| "There is no added-line limit. No auxiliary solution files or dependencies.".into());
+    format!("{}\n\n{roles}\n\nYou have {seconds} seconds from the epoch in window.json, including reading, tools and coordination. There is no token ceiling. Finish before the deadline. Only change {} and the corresponding worker candidates. {allowance} The host grades only {} selected before the deadline. Use the supplied checker; do not write the checkpoint/receipt directly. Do not edit fixtures, simulator, checker or window.json. No network, commits, services, prior solutions, cross-attempt reads, judge access or new sessions. Worker directories already contain identical starting files.\n", ch.prompt, ch.candidate, ch.submission)
 }
 fn within_allowance(original: &str, text: &str, cap: usize) -> bool {
     let a: Vec<_> = original.lines().collect();
@@ -312,17 +434,22 @@ fn within_allowance(original: &str, text: &str, cap: usize) -> bool {
     b.len() - row[a.len()] <= cap
 }
 fn source_limits(work: &Path, ch: &Challenge, workers: usize) -> Result<()> {
+    source_limits_with_mailbox(work, ch, workers, false)
+}
+fn source_limits_with_mailbox(work: &Path, ch: &Challenge, workers: usize, mailbox: bool) -> Result<()> {
     let original = &ch.public_files.iter().find(|f| f.path == ch.candidate).unwrap().text;
     for dir in std::iter::once(work.to_owned()).chain((1..=workers).map(|n| work.join(format!("worker-{n}")))) {
         let text = String::from_utf8(plain_bytes(&dir.join(&ch.candidate))?)?;
-        require(within_allowance(original, &text, ch.added_lines_per_candidate), "candidate source allowance exceeded")?;
+        if let Some(cap) = ch.added_lines_per_candidate {
+            require(within_allowance(original, &text, cap), "candidate source allowance exceeded")?;
+        }
         let allowed: BTreeSet<_> = ch
             .public_files
             .iter()
             .map(|f| f.path.as_str())
             .chain(["window.json", ch.submission.as_str(), ch.receipt.as_str(), "selected.tmp", "selected-json.tmp"])
             .collect();
-        for p in files_below(&dir)? {
+        for p in files_below(&dir, mailbox)? {
             let rel = p.strip_prefix(&dir)?.to_string_lossy();
             if (1..=workers).any(|n| rel.starts_with(&format!("worker-{n}/"))) || rel.contains("__pycache__/") {
                 continue;
@@ -332,14 +459,18 @@ fn source_limits(work: &Path, ch: &Challenge, workers: usize) -> Result<()> {
     }
     Ok(())
 }
-fn files_below(root: &Path) -> Result<Vec<PathBuf>> {
+fn files_below(root: &Path, mailbox: bool) -> Result<Vec<PathBuf>> {
     let mut found = vec![];
     let mut dirs = vec![root.to_owned()];
     while let Some(d) = dirs.pop() {
-        for e in fs::read_dir(d)? {
+        for e in fs::read_dir(&d)? {
             let e = e?;
             let t = e.file_type()?;
             require(!t.is_symlink(), "symlinks are not allowed")?;
+            if mailbox && d == root && e.file_name() == swarm::MAILBOX {
+                require(t.is_dir(), "swarm mailbox replaced")?;
+                continue;
+            }
             if t.is_dir() {
                 dirs.push(e.path());
             } else {
@@ -350,7 +481,11 @@ fn files_below(root: &Path) -> Result<Vec<PathBuf>> {
     }
     Ok(found)
 }
+#[cfg(test)]
 fn grade(ch: &Challenge, judge: &Path, stage: &Path, artifact: &[u8]) -> Result<Value> {
+    grade_with_boundary(ch, judge, stage, artifact, false)
+}
+fn grade_with_boundary(ch: &Challenge, judge: &Path, stage: &Path, artifact: &[u8], isolated: bool) -> Result<Value> {
     materialize(stage, &ch.public_files)?;
     fs::write(stage.join(&ch.submission_target), artifact)?;
     let vars = BTreeMap::from([("judge", judge.display().to_string()), ("stage", stage.display().to_string())]);
@@ -358,8 +493,13 @@ fn grade(ch: &Challenge, judge: &Path, stage: &Path, artifact: &[u8]) -> Result<
     for (n, args) in ch.judge_commands.iter().enumerate() {
         check_files(judge, &ch.judge_files)?;
         let args = render(args, &vars);
-        let mut command = Command::new(&args[0]);
-        command.args(&args[1..]).current_dir(stage).env("PYTHONDONTWRITEBYTECODE", "1");
+        let command = if isolated {
+            lab::judge_command(judge, stage, &args, n)?
+        } else {
+            let mut command = Command::new(&args[0]);
+            command.args(&args[1..]).current_dir(stage).env("PYTHONDONTWRITEBYTECODE", "1");
+            command
+        };
         let result = adapters::bounded(command, Duration::from_secs(ch.judge_seconds), stage, &format!("judge-{n}"), None)?;
         checks.push(json!({"command":args,"execution":result}));
         check_files(judge, &ch.judge_files)?;
@@ -373,9 +513,19 @@ fn grade(ch: &Challenge, judge: &Path, stage: &Path, artifact: &[u8]) -> Result<
     require(value.is_finite(), "non-finite score")?;
     Ok(json!({"correct":true,"score":value,"checks":checks,"detail":score}))
 }
-fn attempt(root: &Path, plan: &Plan, cell: &Cell) -> Result<Value> {
+struct Solved {
+    dir: PathBuf,
+    artifact: Vec<u8>,
+    record: Value,
+    failures: Vec<String>,
+}
+struct Solver {
+    dir: PathBuf,
+    work: PathBuf,
+    codex_home: Option<PathBuf>,
+}
+fn prepare_solver(root: &Path, plan: &Plan, cell: &Cell) -> Result<Solver> {
     let ch = &plan.challenge;
-    let model = &plan.config.models[cell.model_index];
     let dir = root.join(&cell.id);
     fs::create_dir(&dir)?;
     let dir = fs::canonicalize(dir)?;
@@ -383,11 +533,23 @@ fn attempt(root: &Path, plan: &Plan, cell: &Cell) -> Result<Value> {
     let judge = dir.join("judge");
     materialize(&work, &ch.public_files)?;
     materialize(&judge, &ch.judge_files)?;
+    let codex_home = plan.config.api_funded.then(|| dir.join("codex-home"));
+    if let Some(home) = &codex_home {
+        lab::private_dir(home)?;
+    }
+    Ok(Solver { dir, work, codex_home })
+}
+fn solve(solver: Solver, plan: &Plan, cell: &Cell, api_key: Option<&str>, swarm: Option<&swarm::Clock>) -> Result<Solved> {
+    let ch = &plan.challenge;
+    let model = &plan.config.models[cell.model_index];
+    let Solver { dir, work, codex_home } = solver;
     let base = &ch.public_files.iter().find(|f| f.path == ch.candidate).unwrap().text;
-    let start_ns = epoch_ns();
+    let start_ns = swarm.map_or_else(epoch_ns, |clock| clock.epoch);
     let window = json!({"started_unix_ns":start_ns.to_string(),"seconds":plan.config.seconds});
     for d in std::iter::once(work.clone()).chain((1..=cell.workers).map(|n| work.join(format!("worker-{n}")))) {
-        materialize(&d, &ch.public_files)?;
+        if d != work {
+            materialize(&d, &ch.public_files)?;
+        }
         save(&d.join("window.json"), &window)?;
         fs::write(d.join(&ch.submission), base)?;
         let mut receipt = ch.initial_receipt.clone();
@@ -398,10 +560,21 @@ fn attempt(root: &Path, plan: &Plan, cell: &Cell) -> Result<Value> {
         receipt["promoted_at_unix_ns"] = json!(start_ns.to_string());
         save(&d.join(&ch.receipt), &receipt)?;
     }
-    let request = json!({"schema_version":1,"model":model.id,"effort":cell.effort,"workers":cell.workers,"workspace":work,
+    let mut request = json!({"schema_version":1,"model":model.id,"effort":cell.effort,"workers":cell.workers,"workspace":work,
         "seconds":plan.config.seconds,"started_unix_ns":start_ns.to_string(),"prompt":prompt(ch,cell,plan.config.seconds)});
+    if let Some(clock) = swarm {
+        request["prompt"] = json!(format!("{}{}", request["prompt"].as_str().unwrap(), clock.instructions(cell)?));
+    }
+    if let Some(service_tier) = &model.service_tier {
+        request["service_tier"] = json!(service_tier);
+    }
+    if let Some(memory) = plan.config.solver_memory_gib {
+        request["solver_memory_gib"] = json!(memory);
+    }
     save(&dir.join("request.json"), &request)?;
-    let mut command = adapters::command(model, cell, &work, &dir)?;
+    let api = api_key.zip(codex_home.as_deref())
+        .map(|(key, home)| (key, home, plan.config.solver_memory_gib.unwrap_or(1)));
+    let mut command = adapters::command(model, cell, &work, &dir, api, swarm.map(|clock| clock.board.as_path()))?;
     if model.adapter == "codex_exec" {
         fs::write(dir.join("stdin"), request["prompt"].as_str().unwrap())?;
     } else {
@@ -411,18 +584,18 @@ fn attempt(root: &Path, plan: &Plan, cell: &Cell) -> Result<Value> {
     let remaining =
         Duration::from_secs(plan.config.seconds).saturating_sub(Duration::from_nanos((epoch_ns() - start_ns).min(u64::MAX as u128) as u64));
     require(!remaining.is_zero(), "setup exhausted the time allowance before model launch")?;
-    let execution = adapters::bounded(
-        command,
-        remaining,
-        &dir,
-        "adapter",
-        Some((&work.join(&ch.submission), &dir.join("selected"), &work.join(&ch.receipt))),
-    )?;
+    let snapshot = (&*work.join(&ch.submission), &*dir.join("selected"), &*work.join(&ch.receipt));
+    let execution = if let Some(clock) = swarm {
+        adapters::bounded_until(command, clock.deadline, &dir, "adapter", Some(snapshot))?
+    } else {
+        adapters::bounded(command, remaining, &dir, "adapter", Some(snapshot))?
+    };
     save(&dir.join("execution.json"), &execution)?;
-    let accounting = adapters::account(model, cell, &dir);
+    let accounting = adapters::account_for_home(model, cell, &dir, codex_home.as_deref());
     save(&dir.join("accounting.json"), &accounting)?;
     let mut failures = vec![];
-    let infrastructure_failure = execution["exit_code"] != 0 && execution["stop"] != "deadline";
+    let planned_stop = matches!(execution["stop"].as_str(), Some("deadline" | "spend_limit"));
+    let infrastructure_failure = execution["exit_code"] != 0 && !planned_stop;
     if execution["cutoff_epoch_ns"]
         .as_str()
         .and_then(|s| s.parse::<u128>().ok())
@@ -433,22 +606,32 @@ fn attempt(root: &Path, plan: &Plan, cell: &Cell) -> Result<Value> {
     if execution["stop"] == "cancelled" || execution["stop"] == "log_limit" {
         failures.push("execution interrupted".into());
     }
-    if execution["exit_code"] != 0 && execution["stop"] != "deadline" {
+    if infrastructure_failure {
         failures.push("adapter exited unsuccessfully".into());
     }
-    let artifact = plain_bytes(&dir.join("selected"))?;
-    if !within_allowance(base, &String::from_utf8_lossy(&artifact), ch.added_lines_per_candidate) {
-        failures.push("selected source allowance exceeded".into());
+    let artifact = if swarm.is_some() {
+        plain_bytes(&dir.join("selected")).unwrap_or_default()
+    } else {
+        plain_bytes(&dir.join("selected"))?
+    };
+    if let Some(cap) = ch.added_lines_per_candidate {
+        if !within_allowance(base, &String::from_utf8_lossy(&artifact), cap) {
+            failures.push("selected source allowance exceeded".into());
+        }
     }
-    let receipt: Value = load(&work.join(&ch.receipt))?;
-    if receipt["sha256"] != hash(&artifact) {
+    let receipt: Value = if swarm.is_some() {
+        swarm::selected_receipt(&work, ch, &artifact, start_ns, plan.config.seconds)
+    } else {
+        load(&work.join(&ch.receipt))?
+    };
+    if swarm.is_none() && receipt["sha256"] != hash(&artifact) {
         failures.push("checkpoint receipt hash mismatch".into());
     }
     let stamp = receipt["promoted_at_unix_ns"]
         .as_u64()
         .map(|v| v as u128)
         .or_else(|| receipt["promoted_at_unix_ns"].as_str().and_then(|s| s.parse().ok()));
-    if !stamp.is_some_and(|s| s >= start_ns && s <= start_ns + plan.config.seconds as u128 * 1_000_000_000) {
+    if swarm.is_none() && !stamp.is_some_and(|s| s >= start_ns && s <= start_ns + plan.config.seconds as u128 * 1_000_000_000) {
         failures.push("checkpoint outside window".into());
     }
     for d in std::iter::once(work.clone()).chain((1..=cell.workers).map(|n| work.join(format!("worker-{n}")))) {
@@ -460,41 +643,104 @@ fn attempt(root: &Path, plan: &Plan, cell: &Cell) -> Result<Value> {
             failures.push("window changed".into());
         }
     }
-    if let Err(e) = source_limits(&work, ch, cell.workers) {
+    let limits = if swarm.is_some() {
+        source_limits_with_mailbox(&work, ch, cell.workers, true)
+    } else {
+        source_limits(&work, ch, cell.workers)
+    };
+    if let Err(e) = limits {
         failures.push(e.to_string());
     }
     if accounting["settings_valid"] != true {
         failures.push("adapter settings/delegation not verified".into());
     }
-    let grading = match grade(ch, &judge, &dir.join("stage"), &artifact) {
-        Ok(v) => v,
-        Err(e) => json!({"correct":false,"error":e.to_string()}),
+    let record = json!({"cell":cell,"infrastructure_failure":infrastructure_failure,"execution":execution,"accounting":accounting,
+        "artifact_sha256":hash(&artifact),"receipt":receipt});
+    Ok(Solved { dir, artifact, record, failures })
+}
+fn finish(ch: &Challenge, mut solved: Solved, isolated: bool) -> Value {
+    let grading = if adapters::cancelled() {
+        json!({"correct":false,"error":"grading skipped after cancellation"})
+    } else {
+        match grade_with_boundary(ch, &solved.dir.join("judge"), &solved.dir.join("stage"), &solved.artifact, isolated) {
+            Ok(v) => v,
+            Err(e) => json!({"correct":false,"error":e.to_string()}),
+        }
     };
     if grading["correct"] != true {
-        failures.push("judge rejected submission".into());
+        solved.failures.push("judge rejected submission".into());
     }
-    Ok(
-        json!({"cell":cell,"valid":failures.is_empty(),"failures":failures,"infrastructure_failure":infrastructure_failure,"execution":execution,"accounting":accounting,
-        "artifact_sha256":hash(&artifact),"receipt":receipt,"grading":grading}),
-    )
+    solved.record["valid"] = json!(solved.failures.is_empty());
+    solved.record["failures"] = json!(solved.failures);
+    solved.record["grading"] = grading;
+    solved.record
 }
 fn run(root: &Path) -> Result<()> {
-    let plan = frozen_plan(root)?;
+    run_campaign(root, None)
+}
+fn run_campaign(root: &Path, key_file: Option<&Path>) -> Result<()> {
+    let (plan, inputs) = frozen_plan(root)?;
+    require(
+        plan.config.api_funded == key_file.is_some(),
+        "use run-api with a private key file for API-funded plans; use run for other plans",
+    )?;
+    let key = if let Some(path) = key_file {
+        let key = lab::read_key(path)?;
+        lab::preflight(&plan, root)?;
+        Some(key)
+    } else {
+        None
+    };
     fs::OpenOptions::new().write(true).create_new(true).open(root.join("started"))?;
-    for cell in &plan.cells {
-        frozen_plan(root)?;
-        let row = if let Some(reason) = &cell.unavailable {
-            json!({"cell":cell,"valid":false,"unavailable":reason})
-        } else {
-            match attempt(root, &plan, cell) {
-                Ok(v) => v,
-                Err(e) => json!({"cell":cell,"valid":false,"error":e.to_string(),
-            "accounting":load::<Value>(&root.join(&cell.id).join("accounting.json")).ok()}),
-            }
-        };
-        save(&root.join(format!("{}.json", cell.id)), &row)?;
-        println!("{}", json!({"id":cell.id,"valid":row["valid"],"score":row["grading"]["score"]}));
-        if row.get("error").is_some() || row["infrastructure_failure"] == true || adapters::cancelled() {
+    if plan.config.vliw_swarm {
+        inputs.check()?;
+        swarm::run(root, &plan, key.as_deref())?;
+        return report(root);
+    }
+    for wave in plan.cells.chunks(plan.config.parallelism) {
+        if adapters::cancelled() {
+            break;
+        }
+        inputs.check()?;
+        let outcomes = std::thread::scope(|scope| {
+            let handles: Vec<_> = wave
+                .iter()
+                .map(|cell| {
+                    if cell.unavailable.is_some() || adapters::cancelled() {
+                        return None;
+                    }
+                    let plan = &plan;
+                    let key = key.as_deref();
+                    Some(scope.spawn(move || {
+                        prepare_solver(root, plan, cell)
+                            .and_then(|solver| solve(solver, plan, cell, key, None))
+                            .map_err(|e| e.to_string())
+                    }))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.map(|worker| worker.join().unwrap_or_else(|_| Err("solver thread panicked".into()))))
+                .collect::<Vec<_>>()
+        });
+        let mut halt = false;
+        for (cell, outcome) in wave.iter().zip(outcomes) {
+            let row = match outcome {
+                Some(Ok(solved)) => finish(&plan.challenge, solved, plan.config.api_funded),
+                Some(Err(e)) => json!({
+                    "cell":cell,"valid":false,"error":e,
+                    "accounting":load::<Value>(&root.join(&cell.id).join("accounting.json")).ok(),
+                }),
+                None => match &cell.unavailable {
+                    Some(reason) => json!({"cell":cell,"valid":false,"unavailable":reason}),
+                    None => continue,
+                }
+            };
+            save(&root.join(format!("{}.json", cell.id)), &row)?;
+            println!("{}", json!({"id":cell.id,"valid":row["valid"],"score":row["grading"]["score"]}));
+            halt |= row.get("error").is_some() || row["infrastructure_failure"] == true;
+        }
+        if halt || adapters::cancelled() {
             break;
         }
     }
@@ -511,6 +757,9 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
 fn report_value(root: &Path) -> Result<Value> {
     require(fs::read_to_string(root.join("plan.sha256"))? == hash(&fs::read(root.join("plan.json"))?), "sealed plan changed")?;
     let plan: Plan = load(&root.join("plan.json"))?;
+    if plan.config.vliw_swarm {
+        return swarm::report(root, &plan);
+    }
     let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut total = 0.0;
     let mut known = 0;
@@ -555,6 +804,7 @@ fn report_value(root: &Path) -> Result<Value> {
         p["observed_frontier"] = json!(p["frontier_eligible"] == true && !dominated);
     }
     Ok(json!({"schema_version":1,"challenge":plan.challenge.id,"direction":plan.challenge.direction,"groups":summary,
+        "parallelism":plan.config.parallelism,"api_funded":plan.config.api_funded,
         "solver_cost_equivalent_known_sum":total,"cells_with_cost":known,"planned_cells":plan.cells.len(),"campaign_overhead_cost":null,"cost_note":"Not a bill; missing costs and outer researcher are not zero."}))
 }
 fn report(root: &Path) -> Result<()> {
@@ -569,7 +819,10 @@ fn cli(args: &[String]) -> Result<()> {
                 "usage: plan CONFIG PRESET CHALLENGE | prepare CONFIG PRESET CHALLENGE NEW_DIRECTORY",
             )?;
             let config: Config = load(Path::new(&args[2]))?;
-            let ch: Challenge = load(Path::new(&args[4]))?;
+            let mut ch: Challenge = load(Path::new(&args[4]))?;
+            if config.vliw_swarm {
+                ch.added_lines_per_candidate = None;
+            }
             validate(&config, &ch, &args[3])?;
             if args[1] == "prepare" {
                 prepare(config, ch, &args[3], Path::new(&args[5]))?;
@@ -578,14 +831,27 @@ fn cli(args: &[String]) -> Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(
-                        &json!({"challenge":ch.id,"cells":cells,"max_solver_seconds":cells.iter().filter(|c|c.unavailable.is_none()).count() as u64*config.seconds,"launches_models":false})
+                        &{
+                            let mut preview = json!({"challenge":ch.id,"cells":cells,"parallelism":config.parallelism,"api_funded":config.api_funded,
+                                "max_solver_seconds":cells.iter().filter(|c|c.unavailable.is_none()).count() as u64*config.seconds,"launches_models":false});
+                            if config.vliw_swarm {
+                                preview["swarm"] = swarm::schedule(config.seconds);
+                            }
+                            preview
+                        }
                     )?
                 );
             }
         }
         Some("run") if args.len() == 3 => run(Path::new(&args[2]))?,
+        Some("check-api") if args.len() == 3 => {
+            let root = Path::new(&args[2]);
+            lab::preflight(&frozen_plan(root)?.0, root)?;
+        }
+        Some("run-api") if args.len() == 4 => run_campaign(Path::new(&args[2]), Some(Path::new(&args[3])))?,
         Some("report") if args.len() == 3 => report(Path::new(&args[2]))?,
-        _ => return Err("usage: harness-bench plan|prepare|run|report (see README.md)".into()),
+        Some("swarm-check") if args.len() == 2 => swarm::check_candidate()?,
+        _ => return Err("usage: harness-bench plan|prepare|check-api|run|run-api|report (see README.md)".into()),
     }
     Ok(())
 }

@@ -7,46 +7,7 @@ cycle-count judge. Lower verified VLIW cycles are better.
 The default campaign runs four reasoning tiers with three independent attempts
 per tier. The solo preset uses zero workers; the Codex adapter disables native
 multi-agent delegation and audits the resulting session. The underlying runner
-still supports other configurations, but this repository's example and reported
-results focus on solo attempts.
-
-## Results
-
-![Solo Terra and Sol median VLIW cycles versus cost](results/solo-terra-sol.png)
-
-| Model | Reasoning | Valid cycle scores | Median cycles | Median cost, USD equivalent |
-| --- | --- | --- | ---: | ---: |
-| GPT-6.1 Terra | Low | 1,342; 1,208; 1,194 | 1,208 | $0.3483000–$0.3523248 |
-| GPT-6.1 Terra | Medium | 1,144; 1,197; 1,315 | 1,197 | $0.3744614–$0.4017606 |
-| GPT-6.1 Terra | High | 1,179; 1,190; 1,197 | 1,190 | $0.4050146–$0.4421260 |
-| GPT-6.1 Terra | Extra-high | 1,178; 1,147; 1,130 | 1,147 | $0.4699286 |
-| GPT-6.1 Sol | Low | 1,208; 1,284; 1,164 | 1,208 | $0.5097984 |
-| GPT-6.1 Sol | Medium | 1,181; 1,320; 1,177 | 1,181 | ≥$0.5342032 |
-| GPT-6.1 Sol | High | 1,180; 1,181; 1,164 | 1,180 | $0.4721420 |
-| GPT-6.1 Sol | Extra-high | 1,124; 1,133; 1,399 | 1,133 | $0.4868876–$0.4913336 |
-
-The chart plots separate medians for score and cost; they need not come from the
-same attempt. For incomplete cost records it plots the lower bound of the median;
-the table shows the corresponding possible range. Sol medium has no finite
-upper bound. The lines connect reasoning tiers as visual guides and do not
-represent interpolated measurements. [Machine-readable aggregate results](results/solo-terra-sol.json)
-include unrounded values.
-
-Costs are estimated standard-rate API equivalents for solver usage, not bills;
-they exclude service-tier and long-context adjustments, setup and researcher
-costs. The snapshots used per-million input / cached-input / output rates of
-$1 / $0.05 / $5 for Terra and $2 / $0.10 / $10 for Sol. Missing usage is not
-assumed to cost zero. Failed attempts and replacement usage are not included in
-these per-valid-attempt medians, so they are not total campaign costs.
-
-Both sets used the same version 2 challenge, task prompt, judge, 500-line
-allowance and 600-second limit. All listed attempts passed the frozen judge's
-nine held-out and eight upstream correctness cases. Sol used Codex CLI 0.163.0;
-Terra used 0.164.0 with pinned base instructions and skill catalog. Historical
-Sol injected context could not be fully recovered. The comparison is therefore
-not a controlled model-only experiment. Three attempts per tier are descriptive;
-they do not establish a general model ranking. Private traces and generated
-solutions are not included in this repository.
+still supports other configurations. The default example focuses on solo attempts.
 
 ## Run the benchmark
 
@@ -90,6 +51,110 @@ report. A retry requires a new campaign and its cost remains attributable to the
 experiment. Remove an owned campaign directory only after preserving the results
 needed for recovery.
 
+## Parallel API lab
+
+`lab-sol-astra.json` defines **24 independent solo attempts** with GPT‑6.2 Sol
+and Astra at low, medium, high and extra-high reasoning, three repeats per
+tier, and 600 seconds per attempt. The plan starts at two slots. The runner
+waits for every solver in a wave to stop before grading and admitting the next
+wave. An infrastructure failure stops new waves after the current wave is
+recorded. Each attempt has a private Codex home and an isolated judge. Each
+scope has a one-CPU quota, a 64-task limit and a default memory limit of 1 GiB.
+An API-funded plan can set `solver_memory_gib` from 1 to 4 for its solver scope.
+
+On `rld-vps`, the lab preset pins the native Codex 0.169.1 executable. On
+other hosts, set both model entries to the same absolute native executable
+path and matching version before preparing a plan. API lab execution requires
+Linux, a systemd user manager, Bubblewrap and system Python 3.
+
+Check the 24-attempt plan and run the API key isolation and VLIW judge probes
+locally. These commands make no model requests and require no API key.
+
+```bash
+cargo test --locked --offline
+cargo build --locked --offline --release
+bench=target/release/harness-bench
+"$bench" plan lab-sol-astra.json solo challenges/vliw.json
+mkdir -p campaigns
+"$bench" prepare lab-sol-astra.json solo challenges/vliw.json campaigns/sol-astra-first
+"$bench" check-api campaigns/sol-astra-first
+```
+
+To install a dedicated OpenAI project key, run this in your SSH terminal on
+`rld-vps` as the user that will run the campaign. Paste the value at the
+hidden prompt. The credential stays outside the checkout.
+
+```bash
+(
+  set +x
+  umask 077
+  lab_key_dir="$HOME/.config/vliw-lab"
+  install -d -m 700 -- "$lab_key_dir" || exit 1
+  read -rsp 'OpenAI project API key: ' vliw_lab_key && printf '\n' || exit 1
+  [[ "$vliw_lab_key" == sk-?* ]] || exit 1
+  set -C
+  printf '%s\n' "$vliw_lab_key" > "$lab_key_dir/openai-api-key"
+)
+```
+
+Once the campaign spend is approved, the explicit paid entry point is
+`harness-bench run-api CAMPAIGN KEY_FILE`. The ordinary `run` command rejects
+an API-funded plan. `run-api` validates the private file and repeats the
+offline preflight before dispatch. A campaign's started marker prevents
+accidental replay. A changed binary or concurrency setting requires a newly
+prepared plan. The price table is for API-equivalent reporting. Budget
+approval is a prerequisite for execution and the runner does not meter a
+dollar ceiling. Use `report CAMPAIGN` for all groups and per-cell JSON for
+the result, checkpoint timeline and recorded tokens.
+
+### VLIW swarm experiment card
+
+`lab-vliw-swarm.json` schedules three GPT-6.2 Sol Low sessions on the default
+tier under one 90-minute clock. The objective is the lowest independently
+verified cycle count. All three start from the pristine VLIW kernel in
+private workspaces. The pinned judge accepts candidates with any added-line
+count, subject to the existing 1 MiB source-file limit.
+
+| Owner | Initial direction |
+| --- | --- |
+| Agent 1 | Data movement and scratch pressure |
+| Agent 2 | Computation and representation |
+| Agent 3 | Scheduling and testing promising combinations of peer changes |
+| Coordinator | Shared clock, board snapshots, submission records and judge dispatch |
+
+Solvers can change direction and submit promoted candidates throughout the
+window. The coordinator publishes common, read-only board snapshots at
+minutes 30 and 60. Each solver posts one finding per review and decides what
+to reuse. Reviews run while solvers continue working. Candidate submission
+closes at minute 90, and independent grading follows.
+
+On `rld-vps` the preset points to a lab-local native Codex 0.169.1 binary,
+hash-matched to the solo reference. The plan seals the matching
+`codex-code-mode-host` executable alongside the CLI. Use the same runner
+executable for preparation, preflight and execution. To qualify a new plan
+offline:
+
+```bash
+cargo build --locked --offline --release
+bench=target/release/harness-bench
+"$bench" plan lab-vliw-swarm.json vliw-swarm challenges/vliw.json
+"$bench" prepare lab-vliw-swarm.json vliw-swarm challenges/vliw.json campaigns/my-vliw-swarm
+"$bench" check-api campaigns/my-vliw-swarm
+```
+
+Use a separate campaign directory for each run. Once a run is finished, its
+workspace, logs, submissions, and reports are disposable. Keep the pinned
+runtime in `campaigns/.vliw-swarm-runtime/native-0.169.1` for future runs.
+
+The swarm preflight exercises shared-board reads, write denial, peer
+workspace isolation, and the public checker archive in the actual Codex
+sandbox. After solver cutoff, the independent judge replays distinct
+on-time submissions. The campaign report includes verified score over
+time, self-reported candidate lineage, board timing, and recorded usage and
+throttling. A solver uses `swarm-check` to submit and retain each promoted
+candidate. The paid launch requires a fresh campaign allowance and a spend
+stop threshold for the longer window.
+
 ## How it works
 
 The challenge manifest contains public starting files, protected fixtures,
@@ -98,6 +163,9 @@ version 2 VLIW package uses the original simulator, nine held-out inputs and
 eight upstream correctness cases, with portable local checker and judge
 adaptations recorded in the manifest's provenance. The agent can add at most
 500 lines to its candidate and must select a checkpoint before the deadline.
+An explicitly uncapped campaign sets `added_lines_per_candidate` to `null`
+when preparing its plan. The same judge, checkpoint deadline, and 1 MiB
+source-file limit apply.
 
 The runner freezes the process and selected artifact at cutoff, checks the
 selection receipt, source limits, protected files and adapter settings, then
