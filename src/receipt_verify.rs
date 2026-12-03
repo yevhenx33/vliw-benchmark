@@ -512,9 +512,7 @@ fn audit(receipt: &Value, root: &Path, trusted_plan: &str, total_bytes: &mut u64
 
 fn validated_receipt(receipt_path: &Path) -> Result<(Value, Vec<u8>)> {
     let bytes = plain_bytes(receipt_path)?;
-    let mut decoder = serde_json::Deserializer::from_slice(&bytes);
-    let receipt = Strict::deserialize(&mut decoder)?.0;
-    decoder.end()?;
+    let receipt = strict_json(&bytes)?;
     let tmp = Scratch::new()?;
     fs::write(tmp.0.join("schema.json"), SCHEMA)?;
     fs::write(tmp.0.join("receipt.json"), &bytes)?;
@@ -831,9 +829,7 @@ pub(super) fn anchored_plan(root: &Path, trusted_plan: &str) -> Result<(Plan, u6
         hash(&plan_bytes) == trusted_plan,
         "campaign plan does not match external trust anchor",
     )?;
-    let mut decoder = serde_json::Deserializer::from_slice(&plan_bytes);
-    let plan: Plan = serde_json::from_value(Strict::deserialize(&mut decoder)?.0)?;
-    decoder.end()?;
+    let plan: Plan = serde_json::from_value(strict_json(&plan_bytes)?)?;
     require(
         plan.schema_version == 1,
         "unsupported campaign plan version",

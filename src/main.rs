@@ -329,7 +329,7 @@ fn prepare(config: Config, challenge: Challenge, preset: &str, output: &Path) ->
         cells: cells(&config, preset),
         config,
         challenge,
-        runner_sha256: hash_file(&std::env::current_exe()?)?,
+        runner_sha256: hash_file(Path::new("/proc/self/exe"))?,
         programs,
     };
     if plan.config.api_funded || plan.config.checkpoint_mode.is_some() {
@@ -410,9 +410,9 @@ fn frozen_plan(root: &Path) -> Result<(Plan, PlanInputs)> {
     if plan.config.vliw_swarm {
         require(plan.cells == cells(&plan.config, &plan.preset), "swarm cells do not match the sealed configuration")?;
     }
-    let runner = std::env::current_exe()?;
-    files.insert(runner.clone(), file_identity(&runner)?);
-    require(plan.runner_sha256 == hash_file(&runner)?, "runner changed since prepare")?;
+    let runner = Path::new("/proc/self/exe");
+    files.insert(runner.to_path_buf(), file_identity(runner)?);
+    require(plan.runner_sha256 == hash_file(runner)?, "runner changed since prepare")?;
     for (p, h) in &plan.programs {
         let path = PathBuf::from(p);
         files.insert(path.clone(), file_identity(&path)?);
