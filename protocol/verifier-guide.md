@@ -1,6 +1,6 @@
 # Experimental verifier guide
 
-Run these commands from the repository root. This optional verifier is not needed
+Build with `cargo build --locked` and run these commands from the repository root. This optional verifier is not needed
 to plan a basic solo comparison.
 
 An experimental independent regrader is available for a retained candidate:
@@ -120,4 +120,3 @@ and exactly priced; the chart above instead displays all eight groups and makes
 incomplete-cost bounds explicit here and in the data. This repository is an
 extraction from the harness benchmark package; local tests use fake adapters
 and judges and do not establish live model performance.
-
