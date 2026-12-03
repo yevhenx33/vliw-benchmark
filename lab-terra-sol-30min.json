@@ -13,7 +13,7 @@
     {
       "id": "gpt-6.1-terra",
       "adapter": "codex_exec",
-      "program": "/home/ubuntu/.nvm/versions/node/v24.16.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+      "program": "/home/ubuntu/Benchmark/campaigns/.vliw-swarm-runtime/native-0.169.1/vendor/x86_64-unknown-linux-musl/bin/codex",
       "tiers": {
         "light": "low",
         "medium": "medium",
@@ -32,7 +32,7 @@
     {
       "id": "gpt-6.1-sol",
       "adapter": "codex_exec",
-      "program": "/home/ubuntu/.nvm/versions/node/v24.16.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+      "program": "/home/ubuntu/Benchmark/campaigns/.vliw-swarm-runtime/native-0.169.1/vendor/x86_64-unknown-linux-musl/bin/codex",
       "tiers": {
         "light": "low",
         "medium": "medium",
