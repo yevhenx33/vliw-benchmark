@@ -6,17 +6,17 @@ to plan a basic solo comparison.
 An experimental independent regrader is available for a retained candidate:
 
 ```sh
-/tmp/vliw-benchmark-build/debug/harness-bench verify-artifact challenges/vliw.json EXPECTED_MANIFEST_SHA256 CANDIDATE NEW_DIRECTORY
-/tmp/vliw-benchmark-build/debug/harness-bench verify-receipt RECEIPT EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256
-/tmp/vliw-benchmark-build/debug/harness-bench verify-chain RECEIPT_DIRECTORY EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256
-/tmp/vliw-benchmark-build/debug/harness-bench verify-accounting RECEIPT EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256
-/tmp/vliw-benchmark-build/debug/harness-bench verify-provenance RECEIPT EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256 TRUSTED_ATTEMPT_SHA256
-/tmp/vliw-benchmark-build/debug/harness-bench verify-settings RECEIPT EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256 TRUSTED_ATTEMPT_SHA256
-/tmp/vliw-benchmark-build/debug/harness-bench verify-report RECEIPT_DIRECTORY EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256 REPORT_JSON
-/tmp/vliw-benchmark-build/debug/harness-bench regrade-report RECEIPT_DIRECTORY EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256 NEW_DIRECTORY [EXPECTED_REPORT_JSON]
-/tmp/vliw-benchmark-build/debug/harness-bench verify-score RECEIPT EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256 NEW_DIRECTORY [RECEIPT_DIRECTORY]
-/tmp/vliw-benchmark-build/debug/harness-bench export-host-receipts CAMPAIGN TRUSTED_PLAN_SHA256 NEW_DIRECTORY
-/tmp/vliw-benchmark-build/debug/harness-bench check-codex-boundary NATIVE_CODEX NEW_DIRECTORY
+target/debug/harness-bench verify-artifact challenges/vliw.json EXPECTED_MANIFEST_SHA256 CANDIDATE NEW_DIRECTORY
+target/debug/harness-bench verify-receipt RECEIPT EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256
+target/debug/harness-bench verify-chain RECEIPT_DIRECTORY EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256
+target/debug/harness-bench verify-accounting RECEIPT EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256
+target/debug/harness-bench verify-provenance RECEIPT EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256 TRUSTED_ATTEMPT_SHA256
+target/debug/harness-bench verify-settings RECEIPT EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256 TRUSTED_ATTEMPT_SHA256
+target/debug/harness-bench verify-report RECEIPT_DIRECTORY EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256 REPORT_JSON
+target/debug/harness-bench regrade-report RECEIPT_DIRECTORY EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256 NEW_DIRECTORY [EXPECTED_REPORT_JSON]
+target/debug/harness-bench verify-score RECEIPT EVIDENCE_DIRECTORY TRUSTED_PLAN_SHA256 NEW_DIRECTORY [RECEIPT_DIRECTORY]
+target/debug/harness-bench export-host-receipts CAMPAIGN TRUSTED_PLAN_SHA256 NEW_DIRECTORY
+target/debug/harness-bench check-codex-boundary NATIVE_CODEX NEW_DIRECTORY
 ```
 
 The manifest and plan digests must be obtained independently, not from the same

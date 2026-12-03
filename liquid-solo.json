@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "seconds": 600,
+  "repeats": 1,
+  "seed": 20261020,
+  "tiers": ["high"],
+  "presets": {"solo": [0]},
+  "models": [{
+    "id": "deepseek-v4.1-flash",
+    "adapter": "liquid_chat",
+    "program": "/usr/bin/bwrap",
+    "tiers": {"high": "high"},
+    "max_workers": 0,
+    "liquid": {
+      "provider": "boundless",
+      "deployment": "boundless/deepseek-v4.1-flash",
+      "precision": "fp8",
+      "attempt_cap_usd": "10.00",
+      "max_output_tokens": 32768
+    }
+  }]
+}

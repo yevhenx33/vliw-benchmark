@@ -18,6 +18,7 @@ mod host_selection;
 mod independent;
 mod receipt_verify;
 mod receipt_export;
+mod liquid;
 #[cfg(test)]
 mod tests;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -94,6 +95,8 @@ struct Model {
     service_tier: Option<String>,
     #[serde(default)]
     pricing: Option<Pricing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    liquid: Option<liquid::Settings>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -190,7 +193,11 @@ fn validate(config: &Config, challenge: &Challenge, preset: &str) -> Result<()> 
         require(config.models.iter().all(|m| m.codex_home.as_ref().is_some_and(|p| Path::new(p).is_absolute())), "host checkpoint mode requires an explicit absolute Codex home")?;
     }
     for m in &config.models {
-        require(!m.id.is_empty() && ["codex_exec", "command_v1"].contains(&m.adapter.as_str()), "unknown adapter or empty model")?;
+        require(!m.id.is_empty() && ["codex_exec", "command_v1", "liquid_codex", "liquid_chat"].contains(&m.adapter.as_str()), "unknown adapter or empty model")?;
+        liquid::validate(m)?;
+        if m.adapter == "liquid_chat" {
+            require(config.seconds <= 600 && config.parallelism == 1 && challenge.added_lines_per_candidate.is_some_and(|cap| cap <= 500), "Liquid Chat requires serial execution and is bounded to 600 seconds and 500 added solution lines")?;
+        }
         require(m.tiers.values().all(|s| !s.is_empty()), "empty native effort mapping")?;
         require(m.unavailable_tiers.iter().all(|(tier, reason)| config.tiers.contains(tier) && m.tiers.contains_key(tier) && !reason.trim().is_empty() && reason.len() <= 512), "unavailable tiers require a known native effort and a bounded reason")?;
         require(m.max_workers <= 5 && (m.adapter != "codex_exec" || m.args.is_empty()), "invalid adapter arguments")?;
@@ -492,6 +499,7 @@ fn within_allowance(original: &str, text: &str, cap: usize) -> bool {
     }
     b.len() - row[a.len()] <= cap
 }
+#[cfg(test)]
 fn source_limits(work: &Path, ch: &Challenge, workers: usize) -> Result<()> {
     source_limits_with_mailbox(work, ch, workers, false, false)
 }
@@ -625,6 +633,10 @@ fn solve(solver: Solver, plan: &Plan, cell: &Cell, api_key: Option<&str>, swarm:
     }
     let mut request = json!({"schema_version":1,"model":model.id,"effort":cell.effort,"workers":cell.workers,"workspace":work,
         "seconds":plan.config.seconds,"started_unix_ns":start_ns.to_string(),"prompt":effective_prompt(ch,cell,plan.config.seconds,host_mode)});
+    if model.adapter == "liquid_chat" {
+        let output = model.liquid.as_ref().ok_or("missing Liquid settings")?.max_output_tokens;
+        request["prompt"] = json!(request["prompt"].as_str().unwrap().replace("There is no token ceiling.", &format!("Each model response allows at most {output} output tokens including reasoning.")));
+    }
     if let Some(clock) = swarm {
         request["prompt"] = json!(format!("{}{}", request["prompt"].as_str().unwrap(), clock.instructions(cell)?));
     }
@@ -637,8 +649,12 @@ fn solve(solver: Solver, plan: &Plan, cell: &Cell, api_key: Option<&str>, swarm:
     save(&dir.join("request.json"), &request)?;
     let api = api_key.zip(codex_home.as_deref())
         .map(|(key, home)| (key, home, plan.config.solver_memory_gib.unwrap_or(1)));
-    let mut command = adapters::command(model, cell, &work, &dir, api, swarm.map(|clock| clock.board.as_path()), host_mode)?;
-    if model.adapter == "codex_exec" {
+    let mut command = if model.adapter == "liquid_chat" {
+        liquid::command(model, &dir)?
+    } else {
+        adapters::command(model, cell, &work, &dir, api, swarm.map(|clock| clock.board.as_path()), host_mode)?
+    };
+    if model.adapter != "command_v1" {
         fs::write(dir.join("stdin"), request["prompt"].as_str().unwrap())?;
     } else {
         fs::write(dir.join("stdin"), serde_json::to_vec(&request)?)?;
@@ -658,6 +674,7 @@ fn solve(solver: Solver, plan: &Plan, cell: &Cell, api_key: Option<&str>, swarm:
         adapters::bounded(command, remaining, &dir, "adapter", Some(snapshot))?
     };
     save(&dir.join("execution.json"), &execution)?;
+    if model.adapter == "liquid_chat" { liquid::finish(model, &dir)?; }
     let mut accounting = adapters::account_for_home(model, cell, &dir, codex_home.as_deref());
     if host_mode {
         match adapters::retain_sessions(model, &dir, &accounting) {
@@ -791,6 +808,7 @@ fn run_campaign(root: &Path, key_file: Option<&Path>) -> Result<()> {
     } else {
         None
     };
+    liquid::admit(&plan.config.models)?;
     fs::OpenOptions::new().write(true).create_new(true).open(root.join("started"))?;
     if plan.config.vliw_swarm {
         inputs.check()?;
@@ -827,10 +845,14 @@ fn run_campaign(root: &Path, key_file: Option<&Path>) -> Result<()> {
         for (cell, outcome) in wave.iter().zip(outcomes) {
             let row = match outcome {
                 Some(Ok(solved)) => finish(&plan.challenge, solved, plan.config.api_funded),
-                Some(Err(e)) => json!({
-                    "cell":cell,"valid":false,"error":e,
-                    "accounting":load::<Value>(&root.join(&cell.id).join("accounting.json")).ok(),
-                }),
+                Some(Err(e)) => {
+                    let dir = root.join(&cell.id);
+                    let model = &plan.config.models[cell.model_index];
+                    let accounting = load::<Value>(&dir.join("accounting.json")).ok().or_else(|| {
+                        model.liquid.as_ref().map(|_| adapters::account(model, cell, &dir))
+                    });
+                    json!({"cell":cell,"valid":false,"error":e,"accounting":accounting})
+                },
                 None => match &cell.unavailable {
                     Some(reason) => json!({"cell":cell,"valid":false,"unavailable":reason}),
                     None => continue,
@@ -869,12 +891,22 @@ fn report_value(root: &Path) -> Result<Value> {
     let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     let mut total = 0.0;
     let mut known = 0;
+    let mut actual_total = rust_decimal::Decimal::ZERO;
+    let mut actual_known = 0;
+    let mut actual_complete = true;
     for cell in &plan.cells {
         let path = root.join(format!("{}.json", cell.id));
         let row = if path.exists() { load::<Value>(&path)? } else { json!({"cell":cell,"valid":false,"unfinished":true}) };
         if let Some(cost) = row["accounting"]["cost_equivalent"].as_f64() {
             total += cost;
             known += 1;
+        }
+        if ["liquid_codex", "liquid_chat"].contains(&plan.config.models[cell.model_index].adapter.as_str()) {
+            if let Some(text) = row["accounting"]["liquid"]["known_charge_usd"].as_str() {
+                actual_total = actual_total.checked_add(liquid::money(&json!(text))?).ok_or("actual charge overflow")?;
+                actual_known += 1;
+            }
+            actual_complete &= row["accounting"]["liquid"]["complete"] == true;
         }
         groups.entry(format!("m{}-{}-w{}", cell.model_index, cell.tier, cell.workers)).or_default().push(row);
     }
@@ -884,6 +916,9 @@ fn report_value(root: &Path) -> Result<Value> {
         let scores: Vec<_> = valid.iter().filter_map(|r| r["grading"]["score"].as_f64()).collect();
         let costs: Vec<_> = rows.iter().filter_map(|r| r["accounting"]["cost_equivalent"].as_f64()).collect();
         let full = valid.len() == rows.len() && costs.len() == rows.len();
+        let actual_costs: Vec<rust_decimal::Decimal> = rows.iter().map(|r|liquid::report_charge(&r["accounting"]["liquid"])).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
+        let actual_full = valid.len() == rows.len() && actual_costs.len() == rows.len()
+            && rows.iter().all(|r| r["accounting"]["settings_valid"] == true && r["accounting"]["liquid"]["settings_valid"] == true);
         let c = &rows[0]["cell"];
         let mi = c["model_index"].as_u64().unwrap() as usize;
         let model = &plan.config.models[mi];
@@ -904,7 +939,10 @@ fn report_value(root: &Path) -> Result<Value> {
             "scores":scores,"median_score":median(scores.clone()),"score_min":scores.iter().copied().reduce(f64::min),"score_max":scores.iter().copied().reduce(f64::max),
             "median_wall_seconds":median(rows.iter().filter_map(|r|r["execution"]["elapsed_seconds"].as_f64()).collect()),
             "exact_usage_cells":rows.iter().filter(|r|r["accounting"]["usage_complete"]==true&&r["accounting"]["settings_valid"]==true).count(),
-            "median_cost_equivalent":median(costs),"frontier_eligible":full,"attempt_results":attempt_results}));
+            "estimated_usage_requests":rows.iter().flat_map(|r|r["accounting"]["liquid"]["token_usage"].as_array().into_iter().flatten()).filter(|u|u["provenance"]=="estimated").count(),
+            "unknown_usage_requests":rows.iter().flat_map(|r|r["accounting"]["liquid"]["token_usage"].as_array().into_iter().flatten()).filter(|u|u["provenance"]=="unknown").count(),
+            "median_cost_equivalent":median(costs),"frontier_eligible":full,"attempt_results":attempt_results,
+            "actual_charge_cells":actual_costs.len(),"median_actual_charge_usd":liquid::median_charge(actual_costs),"actual_frontier_eligible":actual_full}));
     }
     let copy = summary.clone();
     for p in &mut summary {
@@ -921,10 +959,19 @@ fn report_value(root: &Path) -> Result<Value> {
                 better && y <= x && (a != b || y < x)
             });
         p["observed_frontier"] = json!(p["frontier_eligible"] == true && !dominated);
+        let actual_dominated = p["actual_frontier_eligible"] == true && copy.iter().any(|q| {
+            if q["actual_frontier_eligible"] != true { return false; }
+            let a=p["median_score"].as_f64().unwrap(); let b=q["median_score"].as_f64().unwrap();
+            let x=liquid::money(&p["median_actual_charge_usd"]).unwrap(); let y=liquid::money(&q["median_actual_charge_usd"]).unwrap();
+            (if plan.challenge.direction=="min" {b<=a} else {b>=a}) && y<=x && (a!=b || y<x)
+        });
+        p["actual_observed_frontier"] = json!(p["actual_frontier_eligible"] == true && !actual_dominated);
     }
     Ok(json!({"schema_version":1,"challenge":plan.challenge.id,"direction":plan.challenge.direction,"groups":summary,
         "parallelism":plan.config.parallelism,"api_funded":plan.config.api_funded,
-        "solver_cost_equivalent_known_sum":if known == 0 { None } else { Some(total) },"cells_with_cost":known,"planned_cells":plan.cells.len(),"campaign_overhead_cost":null,"cost_note":"Not a bill; missing costs and outer researcher are not zero."}))
+        "solver_cost_equivalent_known_sum":if known == 0 { None } else { Some(total) },"cells_with_cost":known,"planned_cells":plan.cells.len(),"campaign_overhead_cost":null,"cost_note":"Fixed-rate equivalents and actual Liquid charges are separate; missing charges and overhead are not zero.",
+        "liquid_known_charge_usd":if actual_known>0 {Some(actual_total.to_string())} else {None},
+        "liquid_charge_complete":actual_known>0 && actual_complete}))
 }
 fn report(root: &Path) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&report_value(root)?)?);
@@ -1013,8 +1060,10 @@ fn cli(args: &[String]) -> Result<()> {
         }
         Some("run-api") if args.len() == 4 => run_campaign(Path::new(&args[2]), Some(Path::new(&args[3])))?,
         Some("report") if args.len() == 3 => report(Path::new(&args[2]))?,
+        Some("liquid-reconcile") if args.len() == 3 => liquid::reconcile(Path::new(&args[2]))?,
+        Some("liquid-chat-worker") if args.len() == 4 => liquid::worker(Path::new(&args[2]), Path::new(&args[3]))?,
         Some("swarm-check") if args.len() == 2 => swarm::check_candidate()?,
-        _ => return Err("usage: harness-bench plan|prepare|check-api|run|run-api|report|swarm-check|verify-artifact|verify-receipt|verify-chain|verify-accounting|verify-provenance|verify-settings|verify-report|regrade-report|verify-score|export-host-receipts|check-codex-boundary (see README.md)".into()),
+        _ => return Err("usage: harness-bench plan|prepare|check-api|run|run-api|report|liquid-reconcile|swarm-check|verify-artifact|verify-receipt|verify-chain|verify-accounting|verify-provenance|verify-settings|verify-report|regrade-report|verify-score|export-host-receipts|check-codex-boundary (see README.md)".into()),
     }
     Ok(())
 }

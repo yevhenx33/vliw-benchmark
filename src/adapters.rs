@@ -114,11 +114,6 @@ fn bounded_inner(mut command: Command, limit: Duration, deadline: Option<Instant
             break;
         }
         process.seen.extend(descendants(process.child.id()));
-        if start.elapsed() >= limit {
-            stop = "deadline";
-            exit_code = None;
-            break;
-        }
         if let Some(monitor) = host.as_deref_mut() {
             if let Err(e) = monitor.observe() {
                 host_selection_error = Some(e.to_string());
@@ -276,6 +271,7 @@ pub fn throttling(dir: &Path) -> Value {
 fn codex_contexts(model: &Model, dir: &Path, private_home: Option<&Path>) -> Result<Vec<Value>> {
     let events = strict_events(&receipt_verify::read_evidence(dir, "adapter.jsonl", 64 * 1024 * 1024)?)?;
     let root = events.iter().find(|e| e["type"] == "thread.started").and_then(|e| e["thread_id"].as_str()).ok_or("no root thread")?;
+    let root_failed = events.iter().any(|e| e["type"] == "turn.failed" || e["type"] == "error");
     let home = private_home.map(Path::to_path_buf).or_else(|| model
         .codex_home
         .clone()
@@ -327,6 +323,7 @@ fn codex_contexts(model: &Model, dir: &Path, private_home: Option<&Path>) -> Res
         let events = strict_events(&bytes)?;
         let mut usage = Value::Null;
         let mut complete = false;
+        let mut failed = meta["id"] == root && root_failed;
         let mut stable = true;
         let mut settings = vec![];
         let mut last = 0;
@@ -346,7 +343,8 @@ fn codex_contexts(model: &Model, dir: &Path, private_home: Option<&Path>) -> Res
                 spawns += 1;
             }
             if e["type"] == "event_msg" && p["type"] == "task_complete" {
-                complete = true;
+                complete = p["error"].is_null();
+                failed |= !complete;
             }
             if e["type"] == "event_msg" && ["task_started", "turn_aborted"].contains(&p["type"].as_str().unwrap_or("")) {
                 complete = false;
@@ -362,20 +360,24 @@ fn codex_contexts(model: &Model, dir: &Path, private_home: Option<&Path>) -> Res
         }
         let valid = !settings.is_empty() && settings.iter().all(|s| s["model"] == model.id && s["effort"] == settings[0]["effort"]);
         out.push(json!({"id":meta["id"],"parent":meta["parent_thread_id"],"model":settings.first().map(|s|s["model"].clone()),
-            "effort":settings.first().map(|s|s["effort"].clone()),"complete":complete&&stable,"settings_consistent":valid,"cli_version":meta["cli_version"],
+            "effort":settings.first().map(|s|s["effort"].clone()),"complete":complete&&stable&&!failed,"failed":failed,"settings_consistent":valid,"cli_version":meta["cli_version"],
             "usage":usage,"spawn_calls":spawns,"native_path":path,"native_sha256":hash(&bytes)}));
     }
     Ok(out)
 }
-#[cfg(test)]
 pub fn account(model: &Model, cell: &Cell, dir: &Path) -> Value {
     account_for_home(model, cell, dir, None)
 }
 pub fn account_for_home(model: &Model, cell: &Cell, dir: &Path, private_home: Option<&Path>) -> Value {
-    let contexts = if model.adapter == "codex_exec" {
-        match codex_contexts(model, dir, private_home) {
+    if model.adapter == "liquid_chat" { return liquid::chat_account(model, cell, dir); }
+    let contexts = if model.adapter != "command_v1" {
+        match codex_contexts(&liquid::native_model(model, dir), dir, private_home) {
             Ok(c) => c,
-            Err(e) => return json!({"settings_valid":false,"error":e.to_string()}),
+            Err(e) => {
+                let mut value = json!({"settings_valid":false,"usage_complete":false,"error":e.to_string()});
+                if model.adapter == "liquid_codex" { value["liquid"] = liquid::account(model, dir); }
+                return value;
+            },
         }
     } else {
         jsonl(&dir.join("adapter.jsonl")).into_iter().filter(|e| e["type"] == "benchmark.context").collect()
@@ -407,7 +409,7 @@ pub fn account_for_home(model: &Model, cell: &Cell, dir: &Path, private_home: Op
             }
         }
         exact &= c["usage"]["cached_input_tokens"].as_u64().zip(c["usage"]["input_tokens"].as_u64()).is_some_and(|(a, b)| a <= b);
-        if model.adapter == "codex_exec" {
+        if model.adapter != "command_v1" {
             valid &= model.expected_version.as_deref().and_then(|v| v.strip_prefix("codex-cli ")).is_some_and(|v| c["cli_version"] == v);
             if !c["parent"].is_null() {
                 valid &= c["spawn_calls"] == 0;
@@ -417,7 +419,7 @@ pub fn account_for_home(model: &Model, cell: &Cell, dir: &Path, private_home: Op
             exact = false;
         }
     }
-    if model.adapter == "codex_exec" {
+    if model.adapter != "command_v1" {
         valid &= roots.first().is_some_and(|r| r["spawn_calls"].as_u64() == Some(cell.workers as u64));
     }
     let cost = if exact && valid {
@@ -430,8 +432,14 @@ pub fn account_for_home(model: &Model, cell: &Cell, dir: &Path, private_home: Op
     } else {
         None
     };
-    json!({"contexts":contexts,"settings_valid":valid,"usage_complete":exact,"recorded_input":totals[0],"recorded_cached_input":totals[1],
-        "recorded_output":totals[2],"cost_equivalent":cost,"pricing":model.pricing,"billing_adjustments_known":false})
+    let mut accounting = json!({"contexts":contexts,"settings_valid":valid,"usage_complete":exact,"recorded_input":totals[0],"recorded_cached_input":totals[1],
+        "recorded_output":totals[2],"cost_equivalent":cost,"pricing":model.pricing,"billing_adjustments_known":false});
+    if model.adapter == "liquid_codex" {
+        accounting["liquid"] = liquid::account(model, dir);
+        accounting["settings_valid"] = json!(valid && accounting["liquid"]["settings_valid"] == true);
+        accounting["usage_complete"] = json!(exact && accounting["liquid"]["usage_complete"] == true);
+    }
+    accounting
 }
 
 /// Retain bounded, host-only session bytes for independent review after the run.

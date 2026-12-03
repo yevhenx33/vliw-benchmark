@@ -15,8 +15,8 @@ Requirements: Linux, Rust 1.75+, Python 3 and the selected model adapter. Build
 and run the local tests; these do not launch models:
 
 ```sh
-CARGO_TARGET_DIR=/tmp/vliw-benchmark-build cargo test --locked
-CARGO_TARGET_DIR=/tmp/vliw-benchmark-build cargo build --locked
+cargo test --locked
+cargo build --locked
 ```
 
 Review `examples-compare.json` and set the same installed Codex CLI version for
@@ -24,25 +24,26 @@ both models. It has two attempts, so the solver windows total up to 20 minutes;
 setup and grading are additional. Increase `repeats` when you need a median.
 The pricing values are API-equivalent estimates, not a bill.
 
-Plan and prepare without calling a model:
+Plan and prepare without calling a model. Preparation seals the configuration,
+execution order, challenge, runner, and adapter binaries:
 
 ```sh
-/tmp/vliw-benchmark-build/debug/harness-bench plan examples-compare.json solo challenges/vliw.json
-/tmp/vliw-benchmark-build/debug/harness-bench prepare examples-compare.json solo challenges/vliw.json /tmp/my-vliw-comparison
+target/debug/harness-bench plan examples-compare.json solo challenges/vliw.json
+target/debug/harness-bench prepare examples-compare.json solo challenges/vliw.json /tmp/my-vliw-comparison
 ```
 
 Only `run` calls the models:
 
 ```sh
-/tmp/vliw-benchmark-build/debug/harness-bench run /tmp/my-vliw-comparison
-/tmp/vliw-benchmark-build/debug/harness-bench report /tmp/my-vliw-comparison
+target/debug/harness-bench run /tmp/my-vliw-comparison
+target/debug/harness-bench report /tmp/my-vliw-comparison
 ```
 
 The report includes each attempt's recorded input, cached-input and output
 tokens and their base-rate API equivalent. If the session is interrupted, the
 recorded usage and equivalent are lower bounds. They are not billed charges.
-The two attempts run
-sequentially on the same host; the runner does not reserve identical CPU or
+A campaign can start only once. The two comparison attempts run sequentially
+on the same host; the runner does not reserve identical CPU or
 memory availability. It records the selected checkpoint in the agent workspace,
 so its selection provenance is not independently attested.
 
@@ -149,6 +150,20 @@ time, self-reported candidate lineage, board timing, and recorded usage and
 throttling. A solver uses `swarm-check` to submit and retain each promoted
 candidate. The paid launch requires a fresh campaign allowance and a spend
 stop threshold for the longer window.
+
+## Liquid Inference solo setup
+
+The `liquid-solo.json` preset selects the streaming Chat Completions adapter
+and a pinned provider, deployment, and precision. It runs one solo attempt
+with the frozen VLIW judge, up to 600 seconds, 500 added lines, and the
+configured per-attempt dollar cap.
+
+Build with `cargo build --locked` and use the resulting
+`target/debug/harness-bench` to plan and prepare the preset. The normal
+`run` command requires both `VLIW_LIQUID_ENABLE_PAID=1` and a private
+`LIQUID_API_KEY` for Liquid execution. `liquid-reconcile CAMPAIGN` updates
+known receipts and reports actual charges separately from estimated costs.
+The older `liquid_codex` adapter remains readable for reconciliation.
 
 ## How it works
 

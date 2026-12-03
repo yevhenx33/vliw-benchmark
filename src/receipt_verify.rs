@@ -306,9 +306,11 @@ pub(super) fn read_evidence(root: &Path, locator: &str, remaining: u64) -> Resul
 
 pub(super) fn strict_json(bytes: &[u8]) -> Result<Value> {
     let mut decoder = serde_json::Deserializer::from_slice(bytes);
-    let value = Strict::deserialize(&mut decoder)?.0;
+    Strict::deserialize(&mut decoder)?;
     decoder.end()?;
-    Ok(value)
+    // The duplicate-key visitor sees arbitrary-precision numbers as maps.
+    // Decode the validated bytes into Value to retain their numeric type.
+    Ok(serde_json::from_slice(bytes)?)
 }
 
 fn audit(receipt: &Value, root: &Path, trusted_plan: &str, total_bytes: &mut u64) -> Result<Value> {
@@ -2223,6 +2225,8 @@ mod tests {
 
     #[test]
     fn duplicate_keys_are_rejected_recursively() {
+        let value = strict_json(br#"{"value":0.00000000000000000001}"#).unwrap();
+        assert_eq!(value["value"].as_f64(), Some(1e-20));
         assert!(serde_json::from_str::<Strict>(r#"{"outer":{"x":1,"x":2}}"#).is_err());
         assert!(serde_json::from_str::<Strict>(r#"{"outer":[{"x":1}]}"#).is_ok());
     }

@@ -450,6 +450,29 @@ fn host_campaign_regrades_valid_baseline_but_keeps_it_ineligible() {
         .unwrap_err().to_string().contains("report or chart differs"));
 }
 #[test]
+fn liquid_plan_is_offline_and_reports_keep_actual_spend_separate() {
+    let t=Temp::new();let (mut c,ch)=fixture();
+    let supplied:Config=load(Path::new(concat!(env!("CARGO_MANIFEST_DIR"),"/liquid-solo.json"))).unwrap();
+    let m=supplied.models[0].clone();
+    c.models=vec![m];c.tiers=vec!["high".into()];
+    let root=t.0.join("campaign");prepare(c,ch,"solo",&root).unwrap();
+    let plan:Plan=load(&root.join("plan.json")).unwrap();assert_eq!(plan.cells.len(),3);
+    for (i,cell) in plan.cells.iter().enumerate() {
+        save(&root.join(format!("{}.json",cell.id)),&json!({"cell":cell,"valid":true,"grading":{"score":100+i},"accounting":{"settings_valid":true,"usage_complete":i==0,"liquid":{
+            "token_usage":[{"provenance":(["provider_reported","estimated","unknown"][i])}],
+            "settings_valid":true,"known_charge_usd":(["0.01","0.02","0.03"][i]),"complete":i!=1,"actual_charge_usd":if i==1 {None}else{Some(["0.01","0.02","0.03"][i])}}}})).unwrap();
+    }
+    let report=report_value(&root).unwrap();assert_eq!(report["liquid_known_charge_usd"],"0.06");assert_eq!(report["liquid_charge_complete"],false);
+    assert_eq!(report["cells_with_cost"],0);assert_eq!(report["groups"][0]["actual_frontier_eligible"],false);
+    assert_eq!(report["groups"][0]["exact_usage_cells"],1);
+    assert_eq!(report["groups"][0]["estimated_usage_requests"],1);
+    assert_eq!(report["groups"][0]["unknown_usage_requests"],1);
+    let cell=&plan.cells[1];let path=root.join(format!("{}.json",cell.id));let mut row:Value=load(&path).unwrap();
+    row["accounting"]["liquid"]["complete"]=json!(true);row["accounting"]["liquid"]["actual_charge_usd"]=json!("0.02");save(&path,&row).unwrap();
+    let report=report_value(&root).unwrap();assert_eq!(report["liquid_charge_complete"],true);assert_eq!(report["groups"][0]["median_actual_charge_usd"],"0.02");
+    assert_eq!(report["groups"][0]["actual_observed_frontier"],true);assert_eq!(report["groups"][0]["observed_frontier"],false);
+}
+#[test]
 fn invalid_contracts_and_changed_seals_fail_before_execution() {
     let t = Temp::new();
     let (c, mut ch) = fixture();
@@ -582,6 +605,21 @@ fn frozen_vliw_manifest_and_judge_preserve_legacy_rules() {
     let ch: Challenge = serde_json::from_str(include_str!("../challenges/vliw.json")).unwrap();
     let (c, _) = fixture();
     validate(&c, &ch, "solo").unwrap();
+    let liquid: Config = serde_json::from_str(include_str!("../liquid-solo.json")).unwrap();
+    validate(&liquid, &ch, "solo").unwrap();
+    assert_eq!((liquid.seconds, liquid.repeats), (600, 1));
+    assert_eq!(liquid.tiers, ["high"]);
+    assert_eq!(liquid.presets["solo"], [0]);
+    assert_eq!(liquid.models.len(), 1);
+    let settings = liquid.models[0].liquid.as_ref().unwrap();
+    assert_eq!(liquid.models[0].id, "deepseek-v4.1-flash");
+    assert_eq!(settings.provider, "boundless");
+    assert_eq!(settings.deployment, "boundless/deepseek-v4.1-flash");
+    assert_eq!(settings.precision, "fp8");
+    assert_eq!(settings.attempt_cap_usd, "10.00");
+    assert_eq!(ch.added_lines_per_candidate, Some(500));
+    assert!(within_allowance("base\n", &format!("base\n{}", "new\n".repeat(500)), 500));
+    assert!(!within_allowance("base\n", &format!("base\n{}", "new\n".repeat(501)), 500));
     let seeds = &ch.judge_files.iter().find(|f| f.path == "host/heldout-seeds.json").unwrap().text;
     assert_eq!(serde_json::from_str::<Vec<u64>>(seeds).unwrap().len(), 9);
     let old = ch.judge_files[0]
@@ -678,6 +716,18 @@ fn native_adapter_audits_worker_identity_and_rejects_compaction_cost() {
     assert_eq!(r["recorded_input"], 200);
     assert!(r["cost_equivalent"].as_f64().is_some());
     use std::io::Write;
+    let root_path = logs.join("root.jsonl");
+    let original = fs::read(&root_path).unwrap();
+    for failure in [json!({"message":"upstream_failed"}), Value::Null] {
+        fs::OpenOptions::new().append(true).open(&root_path).unwrap().write_all(format!("{}\n", json!({"type":"event_msg","payload":{"type":"task_complete","error":failure}})).as_bytes()).unwrap();
+        let r = adapters::account(m, &cell, &t.0);
+        assert_eq!(r["usage_complete"], false);
+        assert!(r["cost_equivalent"].is_null());
+    }
+    fs::write(&root_path, original).unwrap();
+    fs::OpenOptions::new().append(true).open(t.0.join("adapter.jsonl")).unwrap().write_all(b"{\"type\":\"turn.failed\",\"error\":{\"message\":\"upstream_failed\"}}\n").unwrap();
+    assert_eq!(adapters::account(m, &cell, &t.0)["usage_complete"], false);
+    fs::write(t.0.join("adapter.jsonl"), "{\"type\":\"thread.started\",\"thread_id\":\"root\"}\n").unwrap();
     fs::OpenOptions::new().append(true).open(logs.join("worker.jsonl")).unwrap().write_all(b"{\"type\":\"compacted\"}\n").unwrap();
     assert!(adapters::account(m, &cell, &t.0)["cost_equivalent"].is_null());
     fs::OpenOptions::new().append(true).open(logs.join("root.jsonl")).unwrap().write_all(b"{invalid json}\n").unwrap();

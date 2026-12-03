@@ -8,8 +8,19 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Install fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap python3-jsonschema
       - name: Verify with local adapters and judges
         run: |
           cargo test --locked
           cargo build --locked
+          /usr/bin/python3 tests/test_receipt_schema.py
           target/debug/harness-bench plan examples.json solo challenges/vliw.json
+          target/debug/harness-bench plan examples-compare.json solo challenges/vliw.json
+          target/debug/harness-bench plan examples-host-checkpoint.json solo challenges/vliw.json
+          target/debug/harness-bench plan lab-sol-astra.json solo challenges/vliw.json
+          target/debug/harness-bench plan lab-terra-sol-30min.json solo challenges/vliw.json
+          target/debug/harness-bench plan lab-vliw-swarm.json vliw-swarm challenges/vliw.json
+          target/debug/harness-bench plan liquid-solo.json solo challenges/vliw.json
