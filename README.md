@@ -1,8 +1,8 @@
 # Solo VLIW benchmark
 
-Compare coding models on a frozen VLIW optimization challenge. Each attempt
-uses one agent, a 600-second solver budget and an independent correctness and
-cycle-count judge. Lower verified VLIW cycles are better.
+Compare coding models on the same frozen VLIW optimization task. Each attempt
+runs one model alone with the same harness prompt and a ten-minute limit. The
+same tests check correctness and measure VLIW cycles; fewer cycles are better.
 
 The default campaign runs four reasoning tiers with three independent attempts
 per tier. The solo preset uses zero workers; the Codex adapter disables native
@@ -19,37 +19,32 @@ CARGO_TARGET_DIR=/tmp/vliw-benchmark-build cargo test --locked
 CARGO_TARGET_DIR=/tmp/vliw-benchmark-build cargo build --locked
 ```
 
-Review `examples.json` before use: the included model version and rates are
-historical snapshots. Configure the installed CLI version, model, effort mapping
-and appropriate pricing. `light` maps to the model's `low` effort in the
-example. Model access and provider behavior are not established by a plan.
-Credentials remain in the model CLI, not the configuration or repository.
+Review `examples-compare.json` and set the same installed Codex CLI version for
+both models. It has two attempts, so the solver windows total up to 20 minutes;
+setup and grading are additional. Increase `repeats` when you need a median.
+The pricing values are API-equivalent estimates, not a bill.
 
-Plan and freeze a solo campaign without contacting a model:
-
-```sh
-/tmp/vliw-benchmark-build/debug/harness-bench plan examples.json solo challenges/vliw.json
-/tmp/vliw-benchmark-build/debug/harness-bench prepare examples.json solo challenges/vliw.json /tmp/my-benchmark
-```
-
-`prepare` requires a new directory and seals configuration, execution order,
-challenge, runner and adapter hashes. The default plan is 12 attempts and up to
-2 solver hours, excluding preparation and grading. Reduce `tiers` or `repeats`
-to narrow the campaign. An unavailable model or effort is reported explicitly.
-
-Only `run` contacts models and incurs usage. After reviewing the plan and costs:
+Plan and prepare without calling a model:
 
 ```sh
-/tmp/vliw-benchmark-build/debug/harness-bench run /tmp/my-benchmark
-/tmp/vliw-benchmark-build/debug/harness-bench report /tmp/my-benchmark
+/tmp/vliw-benchmark-build/debug/harness-bench plan examples-compare.json solo challenges/vliw.json
+/tmp/vliw-benchmark-build/debug/harness-bench prepare examples-compare.json solo challenges/vliw.json /tmp/my-vliw-comparison
 ```
 
-Attempts run sequentially in a shuffled block per repeat, without grading
-overlap. A started marker prevents accidental replay; interrupted campaigns
-retain unfinished cells and do not resume automatically. Failures remain in the
-report. A retry requires a new campaign and its cost remains attributable to the
-experiment. Remove an owned campaign directory only after preserving the results
-needed for recovery.
+Only `run` calls the models:
+
+```sh
+/tmp/vliw-benchmark-build/debug/harness-bench run /tmp/my-vliw-comparison
+/tmp/vliw-benchmark-build/debug/harness-bench report /tmp/my-vliw-comparison
+```
+
+The report includes each attempt's recorded input, cached-input and output
+tokens and their base-rate API equivalent. If the session is interrupted, the
+recorded usage and equivalent are lower bounds. They are not billed charges.
+The two attempts run
+sequentially on the same host; the runner does not reserve identical CPU or
+memory availability. It records the selected checkpoint in the agent workspace,
+so its selection provenance is not independently attested.
 
 ## Parallel API lab
 
@@ -183,12 +178,11 @@ one root context with actual model, effort and usage. Qualify adapters before
 claiming comparable results. Missing or inconsistent telemetry does not become an
 exact price. Adapter authentication is external to the configuration.
 
-Reports retain individual scores, validity, observed time and accounting. The
-runner's strict computed frontier includes only groups with every repeat valid
-and exactly priced; the chart above instead displays all eight groups and makes
-incomplete-cost bounds explicit here and in the data. This repository is an
-extraction from the harness benchmark package; local tests use fake adapters
-and judges and do not establish live model performance.
+Reports retain individual scores, validity, observed time and accounting.
+
+The optional [experimental verifier guide](protocol/verifier-guide.md) and
+[proposed protocol](protocol/solo-vliw-v1.md) describe stronger checks. The
+basic comparison is not certified against that protocol.
 
 ## Attribution and license
 

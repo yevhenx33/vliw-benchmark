@@ -64,6 +64,28 @@ fn matrices_repeats_and_unsupported_are_explicit() {
     assert_eq!(cells(&c, "solo").len(), 4);
     c.models[0].max_workers = 0;
     assert!(cells(&c, "teams").iter().filter(|x| x.workers > 0).all(|x| x.unavailable.is_some()));
+    c.models[0].unavailable_tiers.insert("high".into(), "provider does not offer this setting".into());
+    let known = cells(&c, "solo").into_iter().find(|cell| cell.tier == "high").unwrap();
+    assert_eq!(known.effort.as_deref(), Some("high"));
+    assert_eq!(known.unavailable.as_deref(), Some("provider does not offer this setting"));
+    c.models[0].unavailable_tiers.insert("medium".into(), "no native mapping".into());
+    assert!(validate(&c, &ch, "solo").is_err());
+}
+
+#[test]
+fn comparison_example_uses_same_solo_prompt_and_ten_minute_budget() {
+    let config: Config = serde_json::from_str(include_str!("../examples-compare.json")).unwrap();
+    let challenge: Challenge = serde_json::from_str(include_str!("../challenges/vliw.json")).unwrap();
+    validate(&config, &challenge, "solo").unwrap();
+    let cells = cells(&config, "solo");
+    assert_eq!(config.seconds, 600);
+    assert_eq!(cells.len(), 2);
+    assert!(cells.iter().all(|c| c.workers == 0 && c.effort.as_deref() == Some("xhigh") && c.unavailable.is_none()));
+    assert_eq!(effective_prompt(&challenge, &cells[0], config.seconds, false), effective_prompt(&challenge, &cells[1], config.seconds, false));
+    let a = &config.models[0];
+    let b = &config.models[1];
+    assert_ne!(a.id, b.id);
+    assert_eq!((&a.adapter, &a.program, &a.expected_version, &a.codex_home, &a.args), (&b.adapter, &b.program, &b.expected_version, &b.codex_home, &b.args));
 }
 
 #[test]
@@ -93,7 +115,7 @@ fn api_fast_mode_is_an_explicit_codex_override() {
     validate(&config, &challenge, "solo").unwrap();
     let cell = cells(&config, "solo").into_iter().find(|cell| cell.model_index == 0).unwrap();
     let scratch = Temp::new();
-    let command = adapters::command(&config.models[0], &cell, &scratch.0, &scratch.0, Some(("dummy", &scratch.0, 1)), None).unwrap();
+    let command = adapters::command(&config.models[0], &cell, &scratch.0, &scratch.0, Some(("dummy", &scratch.0, 1)), None, false).unwrap();
     let args = command.get_args().collect::<Vec<_>>();
     assert!(args.windows(2).any(|pair| pair == ["-c", "service_tier=\"fast\""]));
     config.models[0].service_tier = Some("ultrafast".into());
@@ -236,6 +258,197 @@ fn plan_does_not_execute_adapter() {
     cli(&["bench".into(), "plan".into(), config.display().to_string(), "solo".into(), challenge.display().to_string()]).unwrap();
     assert_eq!(fs::read_dir(&t.0).unwrap().count(), 2);
 }
+
+#[test]
+fn host_checkpoint_configuration_requires_solo_native_adapter_and_frozen_challenge() {
+    let (mut c, ch) = fixture();
+    c.checkpoint_mode = Some("host_v1".into());
+    assert!(validate(&c, &ch, "solo").is_err());
+    c.models[0].adapter = "codex_exec".into();
+    c.models[0].args.clear();
+    c.models[0].codex_home = Some("/tmp/fixture-home".into());
+    let reference: Challenge = serde_json::from_str(include_str!("../challenges/vliw.json")).unwrap();
+    assert!(validate(&c, &reference, "solo").is_ok());
+    assert!(validate(&c, &reference, "teams").is_err());
+    let mut changed = reference;
+    changed.prompt.push_str(" modified");
+    assert!(validate(&c, &changed, "solo").is_err());
+}
+
+#[test]
+fn host_selection_request_is_allowed_only_in_the_new_configuration() {
+    let t = Temp::new();
+    let (_, ch) = fixture();
+    materialize(&t.0, &ch.public_files).unwrap();
+    fs::write(t.0.join("host-selection-request.json"), "{}").unwrap();
+    assert!(source_limits_with_mailbox(&t.0, &ch, 0, false, false).is_err());
+    assert!(source_limits_with_mailbox(&t.0, &ch, 0, false, true).is_ok());
+    fs::create_dir(t.0.join("__pycache__")).unwrap();
+    fs::write(t.0.join("__pycache__/hidden.py"), "x").unwrap();
+    assert!(source_limits_with_mailbox(&t.0, &ch, 0, false, true).is_err());
+}
+
+#[test]
+#[ignore = "requires a delegated systemd user scope; local fake adapter only"]
+fn host_mode_preserves_observed_selection_but_does_not_claim_qualification() {
+    let t = Temp::new();
+    let (mut c, mut ch) = fixture();
+    c.checkpoint_mode = Some("host_v1".into());
+    c.tiers = vec!["light".into()];
+    c.models[0].args[1].push_str("; printf '7\\n\\n' > selected.py; s=$(sha256sum selected.py | cut -d ' ' -f1); printf '{\"sequence\":1,\"sha256\":\"%s\"}' \"$s\" > request.tmp; mv request.tmp host-selection-request.json; sleep 0.1");
+    ch.submission = "selected.py".into();
+    let cell = cells(&c, "solo").remove(0);
+    let plan = Plan { schema_version: 1, preset: "solo".into(), config: c, challenge: ch, cells: vec![cell.clone()], runner_sha256: String::new(), programs: BTreeMap::new() };
+    let solver = prepare_solver(&t.0, &plan, &cell).unwrap();
+    let row = finish(&plan.challenge, solve(solver, &plan, &cell, None, None).unwrap(), false);
+    assert_eq!(row["valid"], false);
+    assert!(row["failures"].as_array().unwrap().iter().any(|x| x == "host checkpoint configuration is not yet protocol-qualified"));
+    assert_eq!(fs::read(t.0.join(&cell.id).join("host-selected")).unwrap(), b"7\n\n");
+    assert_eq!(row["receipt"]["sequence"], 1);
+}
+
+#[test]
+#[ignore = "requires tmpfs capacity, real Bubblewrap, rustc and a delegated systemd user scope"]
+fn host_campaign_runs_offline_fake_without_certifying_an_invalid_candidate() {
+    let t = Temp::new();
+    let binary = t.0.join("fake-codex");
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_codex.rs");
+    let built = Command::new("rustc").args(["--edition", "2021"]).arg(fixture_path).arg("-o").arg(&binary).status().unwrap();
+    assert!(built.success());
+    let home = t.0.join("codex-home"); fs::create_dir(&home).unwrap();
+    let shm = PathBuf::from(format!("/dev/shm/vliw-host-campaign-test-{}-{}", std::process::id(), epoch_ns()));
+    fs::create_dir(&shm).unwrap();
+    let _cleanup = Temp(shm.clone());
+    let (mut config, _) = fixture();
+    config.checkpoint_mode = Some("host_v1".into()); config.tiers = vec!["light".into(), "medium".into(), "high".into()]; config.repeats = 1;
+    config.models[0].unavailable_tiers.insert("high".into(), "provider does not offer this setting".into());
+    config.models[0].adapter = "codex_exec".into(); config.models[0].program = binary.display().to_string();
+    config.models[0].args.clear(); config.models[0].max_workers = 0;
+    config.models[0].expected_version = Some("codex-cli 0.164.0".into());
+    config.models[0].codex_home = Some(home.display().to_string());
+    let challenge: Challenge = serde_json::from_str(include_str!("../challenges/vliw.json")).unwrap();
+    let root = shm.join("campaign");
+    prepare(config, challenge, "solo", &root).unwrap();
+    run(&root).unwrap();
+    let plan: Plan = load(&root.join("plan.json")).unwrap();
+    let cell = plan.cells.iter().find(|cell| cell.tier == "light").unwrap();
+    let result: Value = load(&root.join(format!("{}.json", cell.id))).unwrap();
+    assert_eq!(result["receipt"]["sequence"], 1);
+    assert_eq!(result["grading"]["correct"], false);
+    assert_eq!(result["valid"], false);
+    assert!(result["failures"].as_array().unwrap().iter().any(|x| x == "host checkpoint configuration is not yet protocol-qualified"));
+    assert_eq!(report_value(&root).unwrap()["groups"][0]["valid"], 0);
+    let anchor = hash(&fs::read(root.join("plan.json")).unwrap());
+    let export = t.0.join("export");
+    receipt_export::export(&root, &anchor, &export).unwrap();
+    let coverage: Value = load(&export.join("coverage.json")).unwrap();
+    assert_eq!(coverage["receipts"], 2);
+    assert_eq!(coverage["unavailable_without_v1_receipt"], 1);
+    let unavailable = plan.cells.iter().find(|cell| cell.tier == "high").unwrap();
+    let unavailable_path = export.join("receipts").join(format!("{}.json", unavailable.id));
+    let unavailable_receipt: Value = load(&unavailable_path).unwrap();
+    assert_eq!(unavailable_receipt["model"]["native_effort"], "high");
+    assert_eq!(unavailable_receipt["execution"]["state"], "unavailable");
+    assert_eq!(unavailable_receipt["execution"]["root_sessions"], Value::Null);
+    assert_eq!(unavailable_receipt["grading"]["status"], "unavailable");
+    assert!(Command::new("/usr/bin/jsonschema").args(["-V", "Draft202012Validator", "-i"]).arg(&unavailable_path)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas/solo-receipt-v1.schema.json")).status().unwrap().success());
+    let receipt_path = export.join("receipts").join(format!("{}.json", cell.id));
+    let receipt: Value = load(&receipt_path).unwrap();
+    assert_eq!(receipt["grading"]["status"], "unavailable");
+    assert_eq!(receipt["accounting"]["status"], "unknown");
+    assert_eq!(receipt["verdict"]["protocol_status"], "unverified");
+    assert!(receipt["execution"]["checkpoint_at"].is_string());
+    assert!(Command::new("/usr/bin/jsonschema").args(["-V", "Draft202012Validator", "-i"]).arg(&receipt_path)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas/solo-receipt-v1.schema.json")).status().unwrap().success());
+    let attempt_hash = receipt["evidence"].as_array().unwrap().iter().find(|e| e["kind"] == "attempt").unwrap()["sha256"].as_str().unwrap();
+    assert_eq!(receipt_verify::provenance(&receipt, &export, &plan, attempt_hash, &mut 0).unwrap()["protocol_status"], "unverified");
+    let mut changed_start = receipt.clone();
+    changed_start["execution"]["started_at"] = json!("2000-01-01T00:00:00Z");
+    assert!(receipt_verify::provenance(&changed_start, &export, &plan, attempt_hash, &mut 0).is_err());
+    let settings = receipt_verify::settings(&receipt, &export, &plan, attempt_hash, &mut 0).unwrap();
+    assert_eq!(settings["session_metadata"], "retained_consistent");
+    assert_eq!(settings["cli_usage_crosscheck"], "matched");
+    assert_eq!(settings["recorded_provider_configuration"], "openai");
+    assert_eq!(settings["recorded_policy"], "matched");
+    assert_eq!(settings["provider_identity"], "unverified");
+    let receipts = export.join("receipts");
+    let mut checked = receipt_verify::chain_report(&receipts, &export, &anchor).unwrap();
+    assert_eq!(checked["plan_coverage"]["unavailable"], 2);
+    assert_eq!(checked["plan_coverage"]["unavailable_with_receipt"], 1);
+    assert_eq!(checked["plan_coverage"]["unavailable_without_native_effort"], 1);
+    assert_eq!(checked["publication_eligible"], false);
+    let report_path = t.0.join("report.json");
+    save(&report_path, &checked).unwrap();
+    assert!(receipt_verify::verify_report(&receipts, &export, &anchor, &report_path).unwrap_err().to_string().contains("report data matches"));
+    let mut wrong_table = checked.clone();
+    wrong_table["recomputed_accounting"][0]["claimed_cycles"] = json!(123);
+    save(&report_path, &wrong_table).unwrap();
+    assert!(receipt_verify::verify_report(&receipts, &export, &anchor, &report_path).unwrap_err().to_string().contains("differs"));
+    checked["chart"] = json!([{"fabricated":true}]);
+    save(&report_path, &checked).unwrap();
+    assert!(receipt_verify::verify_report(&receipts, &export, &anchor, &report_path).unwrap_err().to_string().contains("differs"));
+    let session_path = receipt["evidence"].as_array().unwrap().iter().find(|e| e["kind"] == "native_session").unwrap()["locator"].as_str().unwrap();
+    fs::write(export.join(session_path), b"modified session").unwrap();
+    assert!(receipt_verify::settings(&receipt, &export, &plan, attempt_hash, &mut 0).is_err());
+}
+
+#[test]
+#[ignore = "requires tmpfs capacity, real Bubblewrap, rustc and a delegated systemd user scope"]
+fn host_campaign_regrades_valid_baseline_but_keeps_it_ineligible() {
+    let t = Temp::new();
+    let binary = t.0.join("fake-codex");
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_codex.rs");
+    assert!(Command::new("rustc").args(["--edition", "2021", "--cfg", "vliw_valid"]).arg(fixture_path).arg("-o").arg(&binary).status().unwrap().success());
+    let home = t.0.join("codex-home"); fs::create_dir(&home).unwrap();
+    let shm = PathBuf::from(format!("/dev/shm/vliw-host-valid-test-{}-{}", std::process::id(), epoch_ns()));
+    fs::create_dir(&shm).unwrap();
+    let _cleanup = Temp(shm.clone());
+    let (mut config, _) = fixture();
+    config.checkpoint_mode = Some("host_v1".into()); config.tiers = vec!["light".into()]; config.repeats = 1;
+    config.models[0].adapter = "codex_exec".into(); config.models[0].program = binary.display().to_string();
+    config.models[0].args.clear(); config.models[0].max_workers = 0;
+    config.models[0].expected_version = Some("codex-cli 0.164.0".into());
+    config.models[0].codex_home = Some(home.display().to_string());
+    let challenge: Challenge = serde_json::from_str(include_str!("../challenges/vliw.json")).unwrap();
+    let root = shm.join("campaign");
+    prepare(config, challenge, "solo", &root).unwrap();
+    run(&root).unwrap();
+    let plan: Plan = load(&root.join("plan.json")).unwrap();
+    let result: Value = load(&root.join(format!("{}.json", plan.cells[0].id))).unwrap();
+    assert_eq!(result["receipt"]["sequence"], 1);
+    assert_eq!(result["grading"]["correct"], true);
+    assert_eq!(result["grading"]["score"], 147734);
+    assert_eq!(result["valid"], false);
+    assert_eq!(report_value(&root).unwrap()["groups"][0]["valid"], 0);
+    let anchor = hash(&fs::read(root.join("plan.json")).unwrap());
+    let export = t.0.join("export");
+    receipt_export::export(&root, &anchor, &export).unwrap();
+    let receipt_path = export.join("receipts").join(format!("{}.json", plan.cells[0].id));
+    let receipt: Value = load(&receipt_path).unwrap();
+    assert_eq!(receipt["grading"]["status"], "verified");
+    assert_eq!(receipt["grading"]["worst_cycles"], 147734);
+    assert!(Command::new("/usr/bin/jsonschema").args(["-V", "Draft202012Validator", "-i"]).arg(&receipt_path)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas/solo-receipt-v1.schema.json")).status().unwrap().success());
+    let verification = t.0.join("verification");
+    assert!(receipt_verify::verify_score(&receipt_path, &export, &anchor, &verification, None).is_err());
+    let result: Value = load(&verification.join("score-verification.json")).unwrap();
+    assert_eq!(result["public_artifact_grade"], "verified");
+    assert_eq!(result["protocol_status"], "unverified");
+    let receipts = export.join("receipts");
+    let report_dir = t.0.join("descriptive-report");
+    receipt_verify::regrade_report(&receipts, &export, &anchor, &report_dir, None).unwrap();
+    let report_path = report_dir.join("report.json");
+    let mut report: Value = load(&report_path).unwrap();
+    assert_eq!(report["chart"][0]["median_artifact_cycles"], "147734");
+    assert_eq!(report["chart"][0]["cost_evidence"], "unverified_recorded_usage");
+    assert_eq!(report["publication_eligible"], false);
+    report["chart"][0]["median_artifact_cycles"] = json!("1");
+    let altered = t.0.join("altered-report.json");
+    save(&altered, &report).unwrap();
+    assert!(receipt_verify::regrade_report(&receipts, &export, &anchor, &t.0.join("tampered-report-check"), Some(&altered))
+        .unwrap_err().to_string().contains("report or chart differs"));
+}
 #[test]
 fn invalid_contracts_and_changed_seals_fail_before_execution() {
     let t = Temp::new();
@@ -247,7 +460,8 @@ fn invalid_contracts_and_changed_seals_fail_before_execution() {
     let (c, ch) = fixture();
     let root = t.0.join("campaign");
     prepare(c, ch, "solo", &root).unwrap();
-    frozen_plan(&root).unwrap();
+    let (plan, _) = frozen_plan(&root).unwrap();
+    assert_eq!(plan.runner_sha256, hash_file(Path::new("/proc/self/exe")).unwrap());
     fs::write(root.join("plan.sha256"), "wrong").unwrap();
     assert!(frozen_plan(&root).is_err());
 }
@@ -266,6 +480,13 @@ fn repeated_solo_campaign_and_second_challenge_use_same_runner() {
         assert_eq!(r["grading"]["score"], 7.0);
         assert!(r["accounting"]["cost_equivalent"].as_f64().unwrap() > 0.0);
     }
+    let report = report_value(&root).unwrap();
+    let attempt = &report["groups"][0]["attempt_results"][0];
+    assert_eq!(attempt["input_tokens"], 100);
+    assert_eq!(attempt["cached_input_tokens"], 50);
+    assert_eq!(attempt["output_tokens"], 10);
+    assert_eq!(attempt["base_api_equivalent"]["lower_usd"], "0.000205");
+    assert_eq!(attempt["base_api_equivalent"]["status"], "partial_recorded_usage");
     assert!(run(&root).is_err());
     let (_, mut ch) = fixture();
     ch.id = "other-problem".into();
@@ -274,6 +495,13 @@ fn repeated_solo_campaign_and_second_challenge_use_same_runner() {
     let judge = t.0.join("second-judge");
     materialize(&judge, &ch.judge_files).unwrap();
     assert_eq!(grade(&ch, &judge, &stage, b"7\n").unwrap()["score"], 7.0);
+}
+
+#[test]
+fn missing_token_records_stay_unknown() {
+    assert_eq!(recorded_tokens(&json!({}), "input_tokens"), None);
+    assert_eq!(recorded_tokens(&json!({"contexts":[]}), "input_tokens"), None);
+    assert_eq!(recorded_tokens(&json!({"contexts":[{"usage":{"input_tokens":2}},{"usage":{}}]}), "input_tokens"), None);
 }
 #[test]
 fn deadline_and_normal_exit_kill_late_writers() {
@@ -452,6 +680,8 @@ fn native_adapter_audits_worker_identity_and_rejects_compaction_cost() {
     use std::io::Write;
     fs::OpenOptions::new().append(true).open(logs.join("worker.jsonl")).unwrap().write_all(b"{\"type\":\"compacted\"}\n").unwrap();
     assert!(adapters::account(m, &cell, &t.0)["cost_equivalent"].is_null());
+    fs::OpenOptions::new().append(true).open(logs.join("root.jsonl")).unwrap().write_all(b"{invalid json}\n").unwrap();
+    assert_eq!(adapters::account(m, &cell, &t.0)["settings_valid"], false);
 }
 
 #[test]

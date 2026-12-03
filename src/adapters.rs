@@ -72,12 +72,15 @@ impl Drop for Process {
     }
 }
 pub fn bounded(command: Command, limit: Duration, dir: &Path, name: &str, snapshot: Option<(&Path, &Path, &Path)>) -> Result<Value> {
-    bounded_inner(command, limit, None, dir, name, snapshot)
+    bounded_inner(command, limit, None, dir, name, snapshot, None)
 }
 pub fn bounded_until(command: Command, deadline: Instant, dir: &Path, name: &str, snapshot: Option<(&Path, &Path, &Path)>) -> Result<Value> {
-    bounded_inner(command, Duration::ZERO, Some(deadline), dir, name, snapshot)
+    bounded_inner(command, Duration::ZERO, Some(deadline), dir, name, snapshot, None)
 }
-fn bounded_inner(mut command: Command, limit: Duration, deadline: Option<Instant>, dir: &Path, name: &str, snapshot: Option<(&Path, &Path, &Path)>) -> Result<Value> {
+pub fn bounded_host(command: Command, limit: Duration, dir: &Path, name: &str, monitor: &mut host_selection::Monitor) -> Result<Value> {
+    bounded_inner(command, limit, None, dir, name, None, Some(monitor))
+}
+fn bounded_inner(mut command: Command, limit: Duration, deadline: Option<Instant>, dir: &Path, name: &str, snapshot: Option<(&Path, &Path, &Path)>, mut host: Option<&mut host_selection::Monitor>) -> Result<Value> {
     let out = dir.join(format!("{name}.jsonl"));
     let err = dir.join(format!("{name}.stderr"));
     command.stdout(fs::File::create(&out)?).stderr(fs::File::create(&err)?).process_group(0);
@@ -93,6 +96,7 @@ fn bounded_inner(mut command: Command, limit: Duration, deadline: Option<Instant
     let exit_code;
     let mut checkpoints = vec![];
     let mut last_receipt = Value::Null;
+    let mut host_selection_error = None;
     loop {
         if cancelled() {
             stop = "cancelled";
@@ -110,6 +114,19 @@ fn bounded_inner(mut command: Command, limit: Duration, deadline: Option<Instant
             break;
         }
         process.seen.extend(descendants(process.child.id()));
+        if start.elapsed() >= limit {
+            stop = "deadline";
+            exit_code = None;
+            break;
+        }
+        if let Some(monitor) = host.as_deref_mut() {
+            if let Err(e) = monitor.observe() {
+                host_selection_error = Some(e.to_string());
+                stop = "host_selection_error";
+                exit_code = None;
+                break;
+            }
+        }
         if let Some((_, _, receipt)) = snapshot {
             if let Ok(value) = load::<Value>(receipt) {
                 if value != last_receipt && checkpoints.len() < 1000 {
@@ -142,16 +159,27 @@ fn bounded_inner(mut command: Command, limit: Duration, deadline: Option<Instant
     }
     let snapshot_error =
         snapshot.and_then(|(from, to, _)| plain_bytes(from).and_then(|bytes| Ok(fs::write(to, bytes)?)).err().map(|e| e.to_string()));
+    let host_cutoff_elapsed_ns = host.as_deref().map(|m| m.elapsed_ns().to_string());
     drop(process);
     Ok(
         json!({"stop":stop,"exit_code":exit_code,"elapsed_seconds":elapsed,"launched_epoch_ns":launched_ns.to_string(),
-            "cutoff_epoch_ns":cutoff_epoch_ns,"checkpoints":checkpoints,"snapshot_error":snapshot_error,"stdout_sha256":hash(&fs::read(out)?),"stderr_sha256":hash(&fs::read(err)?)}),
+            "cutoff_epoch_ns":cutoff_epoch_ns,"host_cutoff_elapsed_ns":host_cutoff_elapsed_ns,"host_selection_error":host_selection_error,"checkpoints":checkpoints,"snapshot_error":snapshot_error,"stdout_sha256":hash(&fs::read(out)?),"stderr_sha256":hash(&fs::read(err)?)}),
     )
 }
-pub fn command(model: &Model, cell: &Cell, work: &Path, dir: &Path, api: Option<(&str, &Path, u8)>, board: Option<&Path>) -> Result<Command> {
+pub fn command(model: &Model, cell: &Cell, work: &Path, dir: &Path, api: Option<(&str, &Path, u8)>, board: Option<&Path>, host_mode: bool) -> Result<Command> {
     let program = resolve(&model.program)?;
     let mut cmd = match api {
         Some((key, home, memory_gib)) => lab::codex_command(&program, home, key, memory_gib),
+        None if host_mode => {
+        let mut c = Command::new("/usr/bin/systemd-run");
+        c.args(["--user", "--scope", "--quiet", "--collect", "--property=MemoryMax=1G", "--property=TasksMax=64", "--property=CPUQuota=100%"]).arg(&program);
+        unsafe { c.pre_exec(|| {
+            let limit = libc::rlimit { rlim_cur: 67_108_864, rlim_max: 67_108_864 };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 { return Err(std::io::Error::last_os_error()); }
+            Ok(())
+        }); }
+        c
+        },
         None => Command::new(&program),
     };
     cmd.current_dir(work).env("PYTHONDONTWRITEBYTECODE", "1");
@@ -191,6 +219,9 @@ pub fn command(model: &Model, cell: &Cell, work: &Path, dir: &Path, api: Option<
                 cmd.args(["-c", &setting]);
             }
             cmd.args(["-c", "forced_login_method=\"api\"", "-c", "web_search=\"disabled\""]);
+        } else if host_mode {
+            cmd.args(["-c", "default_permissions=\"vliw_solo\""]);
+            for setting in codex_boundary::options(&program)? { cmd.args(["-c", &setting]); }
         } else {
             cmd.args(["-s", "workspace-write", "-c", "sandbox_workspace_write.network_access=false"]);
         }
@@ -218,6 +249,14 @@ pub fn command(model: &Model, cell: &Cell, work: &Path, dir: &Path, api: Option<
 fn jsonl(path: &Path) -> Vec<Value> {
     fs::read_to_string(path).unwrap_or_default().split('\n').filter_map(|s| serde_json::from_str(s).ok()).collect()
 }
+fn strict_events(bytes: &[u8]) -> Result<Vec<Value>> {
+    let mut events = Vec::new();
+    for line in bytes.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+        require(events.len() < 100_000, "session event limit exceeded")?;
+        events.push(receipt_verify::strict_json(line)?);
+    }
+    Ok(events)
+}
 pub fn throttling(dir: &Path) -> Value {
     fn rate_signal(message: &str) -> bool {
         let message = message.to_ascii_lowercase();
@@ -235,7 +274,7 @@ pub fn throttling(dir: &Path) -> Value {
     json!({"matching_adapter_events":events,"matching_stderr_lines":stderr_lines})
 }
 fn codex_contexts(model: &Model, dir: &Path, private_home: Option<&Path>) -> Result<Vec<Value>> {
-    let events = jsonl(&dir.join("adapter.jsonl"));
+    let events = strict_events(&receipt_verify::read_evidence(dir, "adapter.jsonl", 64 * 1024 * 1024)?)?;
     let root = events.iter().find(|e| e["type"] == "thread.started").and_then(|e| e["thread_id"].as_str()).ok_or("no root thread")?;
     let home = private_home.map(Path::to_path_buf).or_else(|| model
         .codex_home
@@ -243,9 +282,11 @@ fn codex_contexts(model: &Model, dir: &Path, private_home: Option<&Path>) -> Res
         .or_else(|| std::env::var("CODEX_HOME").ok())
         .map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".codex"));
+    let home = fs::canonicalize(home)?;
     let mut logs = vec![];
     let mut dirs = vec![home.join("sessions")];
     let mut visited = 0;
+    let mut remaining = 64 * 1024 * 1024u64;
     while let Some(d) = dirs.pop() {
         for e in fs::read_dir(d)?.flatten() {
             visited += 1;
@@ -257,17 +298,20 @@ fn codex_contexts(model: &Model, dir: &Path, private_home: Option<&Path>) -> Res
             if e.path().extension().map_or(true, |s| s != "jsonl") {
                 continue;
             }
-            let mut first = String::new();
-            std::io::BufReader::new(fs::File::open(e.path())?).read_line(&mut first)?;
-            if let Ok(v) = serde_json::from_str::<Value>(&first) {
-                logs.push((e.path(), v["payload"].clone()));
+            let path = e.path();
+            let relative = path.strip_prefix(&home)?.to_str().ok_or("invalid session path")?;
+            let bytes = receipt_verify::read_evidence(&home, relative, remaining)?;
+            remaining = remaining.checked_sub(bytes.len() as u64).ok_or("session scan limit")?;
+            if let Some(first) = bytes.split(|b| *b == b'\n').next().filter(|line| !line.is_empty()) {
+                let v = receipt_verify::strict_json(first)?;
+                logs.push((path, v["payload"].clone(), bytes));
             }
         }
     }
     let mut ids = BTreeSet::from([root.to_owned()]);
     loop {
         let n = ids.len();
-        for (_, meta) in &logs {
+        for (_, meta, _) in &logs {
             if meta["parent_thread_id"].as_str().is_some_and(|p| ids.contains(p)) {
                 if let Some(id) = meta["id"].as_str() {
                     ids.insert(id.to_owned());
@@ -279,8 +323,8 @@ fn codex_contexts(model: &Model, dir: &Path, private_home: Option<&Path>) -> Res
         }
     }
     let mut out = vec![];
-    for (path, meta) in logs.into_iter().filter(|(_, m)| m["id"].as_str().is_some_and(|s| ids.contains(s))) {
-        let events = jsonl(&path);
+    for (path, meta, bytes) in logs.into_iter().filter(|(_, m, _)| m["id"].as_str().is_some_and(|s| ids.contains(s))) {
+        let events = strict_events(&bytes)?;
         let mut usage = Value::Null;
         let mut complete = false;
         let mut stable = true;
@@ -319,7 +363,7 @@ fn codex_contexts(model: &Model, dir: &Path, private_home: Option<&Path>) -> Res
         let valid = !settings.is_empty() && settings.iter().all(|s| s["model"] == model.id && s["effort"] == settings[0]["effort"]);
         out.push(json!({"id":meta["id"],"parent":meta["parent_thread_id"],"model":settings.first().map(|s|s["model"].clone()),
             "effort":settings.first().map(|s|s["effort"].clone()),"complete":complete&&stable,"settings_consistent":valid,"cli_version":meta["cli_version"],
-            "usage":usage,"spawn_calls":spawns,"native_path":path,"native_sha256":hash(&fs::read(path)?)}));
+            "usage":usage,"spawn_calls":spawns,"native_path":path,"native_sha256":hash(&bytes)}));
     }
     Ok(out)
 }
@@ -388,4 +432,30 @@ pub fn account_for_home(model: &Model, cell: &Cell, dir: &Path, private_home: Op
     };
     json!({"contexts":contexts,"settings_valid":valid,"usage_complete":exact,"recorded_input":totals[0],"recorded_cached_input":totals[1],
         "recorded_output":totals[2],"cost_equivalent":cost,"pricing":model.pricing,"billing_adjustments_known":false})
+}
+
+/// Retain bounded, host-only session bytes for independent review after the run.
+pub fn retain_sessions(model: &Model, dir: &Path, accounting: &Value) -> Result<Value> {
+    let configured_home = Path::new(model.codex_home.as_ref().ok_or("missing dedicated Codex home")?);
+    let home = fs::canonicalize(configured_home)?;
+    let contexts = accounting["contexts"].as_array().ok_or("session contexts unavailable")?;
+    require(contexts.len() <= 64, "too many session contexts")?;
+    let target = dir.join("retained-sessions");
+    fs::create_dir(&target)?;
+    let mut remaining = 64 * 1024 * 1024u64;
+    let mut records = Vec::new();
+    for (index, context) in contexts.iter().enumerate() {
+        let path = Path::new(context["native_path"].as_str().ok_or("session path unavailable")?);
+        let relative = path.strip_prefix(&home)?;
+        require(relative.starts_with("sessions"), "session outside dedicated Codex home")?;
+        let locator = relative.to_str().ok_or("invalid session path")?;
+        let bytes = receipt_verify::read_evidence(&home, locator, remaining)?;
+        require(context["native_sha256"] == hash(&bytes), "session changed before retention")?;
+        remaining = remaining.checked_sub(bytes.len() as u64).ok_or("session size limit")?;
+        let name = format!("session-{index}.json");
+        use std::io::Write;
+        fs::OpenOptions::new().write(true).create_new(true).open(target.join(&name))?.write_all(&bytes)?;
+        records.push(json!({"index":index,"name":name,"sha256":hash(&bytes)}));
+    }
+    Ok(json!(records))
 }
